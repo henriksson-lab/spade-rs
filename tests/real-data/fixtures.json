@@ -1,0 +1,94 @@
+{
+  "pinned_revision": "76a8a75d7d50ac8b6b462483b95f630a0d417a7f",
+  "fixtures": {
+    "yeast-rna": {
+      "accession": "SRR12389031",
+      "sra_url": "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR12389031/SRR12389031",
+      "sra_bytes": 2279651733,
+      "provenance": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM4710889",
+      "organism": "Saccharomyces cerevisiae",
+      "library": "untreated paired RNA-seq, Illumina HiSeq 4000",
+      "pairs": 200000,
+      "args": [
+        "--rna",
+        "-t",
+        "1",
+        "-m",
+        "16"
+      ],
+      "k_iterations": [
+        49,
+        73
+      ],
+      "reads": [
+        {
+          "path": "SRR12389031_1.fastq.gz",
+          "bases": 30000000,
+          "sequence_quality_sha256": "e2895a191c2a90c71950a4cb27dcce11ad9d8f9632cc43592f6e47ac9de3f868"
+        },
+        {
+          "path": "SRR12389031_2.fastq.gz",
+          "bases": 30000000,
+          "sequence_quality_sha256": "8293a20c9dd07d871b4c97d28ee7935bfe279cca58ac3f0bcc5be206c0289f69"
+        }
+      ],
+      "expected_sha256": {
+        "transcripts.fasta": "791a06a16ae96e7ba6d2adb7fe17da26c7da226547b5653e3b44c6b652f523fa",
+        "hard_filtered_transcripts.fasta": "aabdee273788bc45f319e869d295d4984e933c16ab1bc07d5234a8e73995443d",
+        "soft_filtered_transcripts.fasta": "0dde80a33e05d065b405fe9627711dcb0594fdef82ccb0b3ed6164a33d45c40e",
+        "transcripts.paths": "6054225963f498719d3265982e78992e8d609bd284462d9fe7009fffee304424",
+        "before_rr.fasta": "6b20c6d4e75bbe71b33f8b039d69a04c671c2e2662114f2af76d934662042393",
+        "assembly_graph.fastg": "0d52045dc0af7b4b0d670f5d57ef8e864fd6f4c5c7bc62f9d262068606e20969",
+        "assembly_graph_after_simplification.gfa": "db87184be5d4b3eb4865419117c48a0e2065ca786d9a4b59485c0eb8f2eb43e1",
+        "assembly_graph_with_scaffolds.gfa": "6ddd920837e8fa970a23abbe2cabf09e1484ed46e1f01337ea7277c2be015b82"
+      }
+    },
+    "ecoli-isolate-restart": {
+      "accession": "ERR022075",
+      "sra_url": "https://sra-pub-run-odp.s3.amazonaws.com/sra/ERR022075/ERR022075",
+      "sra_bytes": 2785264201,
+      "provenance": "https://www.ncbi.nlm.nih.gov/sra/ERX008638",
+      "organism": "Escherichia coli K-12 MG1655",
+      "library": "paired whole-genome sequencing, Illumina Genome Analyzer IIx",
+      "pairs": 200000,
+      "args": [
+        "--isolate",
+        "--only-assembler",
+        "-k",
+        "21,33",
+        "-t",
+        "1",
+        "-m",
+        "16"
+      ],
+      "k_iterations": [
+        21,
+        33
+      ],
+      "stop_after": "k21",
+      "reads": [
+        {
+          "path": "ERR022075_1.fastq.gz",
+          "bases": 20000000,
+          "sequence_quality_sha256": "c22d6a4476c0c284afbc59dda20f8efe2d78d99f32911036a9201c6c492a84c3"
+        },
+        {
+          "path": "ERR022075_2.fastq.gz",
+          "bases": 20400000,
+          "sequence_quality_sha256": "0e05f5e6336f60f338e5c78b7c7e5ccb61fcabf5bd23e5467492cbc46e4adbd6"
+        }
+      ],
+      "expected_sha256": {
+        "contigs.fasta": "dc6728309c7a375a89b96f50f03df52093e841324679ed1f6a15a0383cb7edc4",
+        "scaffolds.fasta": "c9631a021cab2f9024ccd534cf6922b888884a4ba5b1246916e22bb92c579a51",
+        "contigs.paths": "c563e9e87b7b7a45bf01704c79503856c972e4cd97a109b66ee98093730cffa3",
+        "scaffolds.paths": "7adf742ed742d8b21d731ca009691f5082400d62d05e4041d04092ca4e5904a2",
+        "before_rr.fasta": "f6baa796533b8c61dad0c12a5625b0093e019e29a41db914ef56a210a4016af0",
+        "assembly_graph.fastg": "f102fd6c496cf9c3db92ab840c1269a1414720ccc9c69f0d688b39b928b3c320",
+        "assembly_graph_after_simplification.gfa": "283b6620563fca3d5446ae1a9fa838802e478f19520705f99ccaf41ee3e69d0e",
+        "assembly_graph_with_scaffolds.gfa": "825b575af3acc4c0b5eec49e255f612c7ef70d9adde8f1847310a90c6d0efef8",
+        "misc/broken_scaffolds.fasta": "798e5c2a59fbbf8f2a92fcc9d559d9f96b6bc270d700c40b0cb2aecd6202cf7f"
+      }
+    }
+  }
+}

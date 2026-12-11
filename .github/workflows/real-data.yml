@@ -1,0 +1,56 @@
+name: Real-data parity
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/cache@v5
+        id: reads
+        with:
+          path: ${{ runner.temp }}/spades-fixtures
+          key: spades-real-reads-${{ hashFiles('tests/real-data/fixtures.json', 'tests/real-data/run.py') }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake zlib1g-dev
+
+      - name: Fetch and verify bounded read fixtures
+        if: steps.reads.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y sra-toolkit
+          python3 tests/real-data/run.py --fixture-dir "$RUNNER_TEMP/spades-fixtures" --fetch-inputs --verify-inputs
+
+      - name: Build the release launcher
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades --bin spades-bwa
+
+      - name: Compare with pinned upstream outputs
+        run: |
+          /usr/bin/time -v python3 tests/real-data/run.py \
+            --spades rust/target/release/spades \
+            --fixture-dir "$RUNNER_TEMP/spades-fixtures" \
+            --work-root "$RUNNER_TEMP/spades-test-output"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: real-data-logs
+          path: ${{ runner.temp }}/spades-test-output/**/*.log
+          if-no-files-found: ignore
