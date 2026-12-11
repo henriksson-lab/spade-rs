@@ -75,7 +75,7 @@ bwaidx_t *bwa_idx_load_from_shm(const char *hint)
     return NULL; /* Use the ordinary on-disk BWA index. */
 }
 
-int bwa_shm(int argc, char **argv)
+int main_shm(int argc, char **argv)
 {
     (void)argc;
     (void)argv;

@@ -169,7 +169,7 @@ fn build_bwa(upstream: &Path, include: &Path) {
             .flag("-include")
             .flag("native/windows/bwa_compat.h")
             .define("HAVE_PTHREAD", None);
-        println!("cargo:rustc-link-lib=winpthread");
+        // The Windows GNU Rust target already links MinGW's pthread archive.
     }
     if env::var("CARGO_CFG_TARGET_FAMILY")
         .is_ok_and(|families| families.split(',').any(|family| family == "unix"))
