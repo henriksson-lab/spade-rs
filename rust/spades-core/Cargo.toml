@@ -1,0 +1,38 @@
+[package]
+name = "spades-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[dependencies]
+bytemuck = "1.25.2"
+flate2 = "1.1.11"
+libc = "0.2"
+memmap2 = "0.9"
+noodles-bam = "0.88"
+noodles-sam = "0.84"
+page_size = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9.34"
+shlex = "2"
+tempfile = "3"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[build-dependencies]
+cc = "1"
+
+[features]
+expensive-checks = []
+mpi = []
+
+[[bin]]
+name = "spades-hpc"
+path = "src/bin/spades-hpc.rs"
+required-features = ["mpi"]
+
+[[bin]]
+name = "spades-bwa"
+path = "src/bin/spades-bwa.rs"
+test = false
+bench = false

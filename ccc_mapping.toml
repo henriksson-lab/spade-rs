@@ -1,0 +1,90 @@
+# Function identities that the comparator cannot infer from naming alone.
+
+[[entries]]
+rust = "smooth_3"
+rust_path = "src/common/math/smooth.rs"
+other = "Smooth3"
+other_path = "src/common/math/smooth.hpp"
+
+[[entries]]
+rust = "pyramid_merge_mpi"
+rust_path = "src/projects/hpcspades/mpi/alignment/sequence_mapper_notifier_mpi.rs"
+other = "SequenceMapperNotifierMPI::PyramidMergeMPI"
+other_path = "src/projects/hpcspades/mpi/alignment/sequence_mapper_notifier_mpi.cpp"
+
+[[entries]]
+rust = "sync_listeners"
+rust_path = "src/projects/hpcspades/mpi/alignment/sequence_mapper_notifier_mpi.rs"
+other = "SequenceMapperNotifierMPI::SyncListeners"
+other_path = "src/projects/hpcspades/mpi/alignment/sequence_mapper_notifier_mpi.cpp"
+
+[[entries]]
+rust = "execute"
+rust_path = "src/projects/spades/series_analysis.rs"
+other = "SeriesAnalysis::run"
+other_path = "src/projects/spades/series_analysis.cpp"
+
+[[entries]]
+rust = "execute"
+rust_path = "src/projects/spades/second_phase_setup.rs"
+other = "SecondPhaseSetup::run"
+other_path = "src/projects/spades/second_phase_setup.cpp"
+
+[[entries]]
+rust = "execute"
+rust_path = "src/projects/spades/wastewater_disentangle.rs"
+other = "WastewaterDisentangle::run"
+other_path = "src/projects/spades/wastewater_disentangle.cpp"
+
+[[entries]]
+rust = "select_lineages"
+rust_path = "src/projects/spades/wastewater_disentangle.rs"
+other = "WastewaterDisentangle::SelectLinaiges"
+other_path = "src/projects/spades/wastewater_disentangle.cpp"
+
+[[entries]]
+rust = "smooth_3r"
+rust_path = "src/common/math/smooth.rs"
+other = "Smooth3R"
+other_path = "src/common/math/smooth.hpp"
+
+[[entries]]
+rust = "smooth_split_3"
+rust_path = "src/common/math/smooth.rs"
+other = "SmoothSplit3"
+other_path = "src/common/math/smooth.hpp"
+
+[[entries]]
+rust = "smooth_3rs3r"
+rust_path = "src/common/math/smooth.rs"
+other = "Smooth3RS3R"
+other_path = "src/common/math/smooth.hpp"
+
+[[entries]]
+rust = "find_genome_mapping_path_with_index"
+rust_path = "src/common/assembly_graph/stats/picture_dump.rs"
+other = "FindGenomeMappingPath"
+other_path = "src/common/assembly_graph/stats/picture_dump.hpp"
+other_line = 47
+
+[[entries]]
+rust = "find_genome_mapping_path"
+rust_path = "src/common/assembly_graph/stats/picture_dump.rs"
+other = "FindGenomeMappingPath"
+other_path = "src/common/assembly_graph/stats/picture_dump.hpp"
+other_line = 55
+
+[[entries]]
+rust = "print"
+rust_path = "src/common/assembly_graph/stats/picture_dump.rs"
+rust_class = "DetailInfoPrinter"
+other = "operator()"
+other_path = "src/common/assembly_graph/stats/picture_dump.hpp"
+other_line = 266
+
+[[entries]]
+rust = "write_lengths_to"
+rust_path = "src/common/assembly_graph/stats/statistics.rs"
+other = "WriteLengths"
+other_path = "src/common/assembly_graph/stats/statistics.hpp"
+other_line = 243

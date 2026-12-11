@@ -1,0 +1,7 @@
+[workspace]
+members = ["spades-core", "spades-cli"]
+resolver = "3"
+
+# The upstream default RelWithDebInfo build retains VERIFY assertions.
+[profile.release]
+debug-assertions = true
