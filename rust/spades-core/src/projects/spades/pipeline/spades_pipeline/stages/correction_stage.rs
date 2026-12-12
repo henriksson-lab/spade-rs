@@ -59,6 +59,7 @@ impl CorrectionStage {
                 template_root: template_root.map(Path::to_owned),
                 max_threads: options.execution.threads(),
                 bwa: bwa.to_owned(),
+                bwa_subcommand: false,
             }
         };
         Some(Self {
@@ -80,6 +81,13 @@ impl CorrectionStage {
     pub fn prepare(&self) -> io::Result<[PreparedCorrectionIteration; 2]> {
         Ok([self.iterations[0].prepare()?, self.iterations[1].prepare()?])
     }
+
+    pub fn with_bwa_subcommand(mut self, enabled: bool) -> Self {
+        for iteration in &mut self.iterations {
+            iteration.bwa_subcommand = enabled;
+        }
+        self
+    }
 }
 
 pub struct CorrectionIterationStage {
@@ -92,6 +100,7 @@ pub struct CorrectionIterationStage {
     template_root: Option<PathBuf>,
     max_threads: usize,
     bwa: PathBuf,
+    bwa_subcommand: bool,
 }
 
 impl CorrectionIterationStage {
@@ -136,7 +145,7 @@ impl CorrectionIterationStage {
     /// Reopens an existing config and recovers its scratch path.
     pub fn resume(&self) -> io::Result<PreparedCorrectionIteration> {
         let config_path = self.config_path();
-        let config = read_config(&config_path)?;
+        let mut config = read_config(&config_path)?;
         let working_dir = config
             .get("work_dir")
             .and_then(Value::as_str)
@@ -147,6 +156,9 @@ impl CorrectionIterationStage {
                     "corrector config is missing a work_dir path",
                 )
             })?;
+        if self.bwa_subcommand && self.configure_bwa(&mut config)? {
+            serde_yaml::to_writer(File::create(&config_path)?, &config).map_err(invalid_yaml)?;
+        }
         Ok(self.prepared(config_path, working_dir))
     }
 
@@ -167,17 +179,28 @@ impl CorrectionIterationStage {
         let mut config = read_config(filename)?;
         let dataset = path::absolute(&self.input_dataset_yaml)?;
         let output = path::absolute(self.corrector_output_dir())?;
-        let bwa = path::absolute(&self.bwa)?;
         for (key, value) in [
             ("dataset", yaml_path(&dataset)?),
             ("output_dir", yaml_path(&output)?),
             ("work_dir", yaml_path(working_dir)?),
             ("max_nthreads", Value::from(self.max_threads)),
-            ("bwa", yaml_path(&bwa)?),
         ] {
             config.insert(Value::from(key), value);
         }
+        self.configure_bwa(&mut config)?;
         serde_yaml::to_writer(File::create(filename)?, &config).map_err(invalid_yaml)
+    }
+
+    fn configure_bwa(&self, config: &mut Mapping) -> io::Result<bool> {
+        let bwa = yaml_path(&path::absolute(&self.bwa)?)?;
+        let subcommand = Value::from(self.bwa_subcommand);
+        let changed =
+            config.get("bwa") != Some(&bwa) || config.get("bwa_subcommand") != Some(&subcommand);
+        if changed {
+            config.insert(Value::from("bwa"), bwa);
+            config.insert(Value::from("bwa_subcommand"), subcommand);
+        }
+        Ok(changed)
     }
 }
 

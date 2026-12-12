@@ -215,8 +215,17 @@ impl<'c> DatasetProcessor<'c> {
         Ok(())
     }
 
+    fn bwa_command(&self) -> Command {
+        let mut command = Command::new(&self.config.bwa);
+        if self.config.bwa_subcommand {
+            command.arg("bwa");
+        }
+        command
+    }
+
     fn run_bwa_index(&self) -> io::Result<()> {
-        let status = Command::new(&self.config.bwa)
+        let status = self
+            .bwa_command()
             .arg("index")
             .arg(&self.genome_file)
             .status()?;
@@ -231,7 +240,7 @@ impl<'c> DatasetProcessor<'c> {
     ) -> io::Result<PathBuf> {
         let directory = self.get_lib_dir(lib_index)?;
         let output = directory.join("tmp.sam");
-        let mut command = Command::new(&self.config.bwa);
+        let mut command = self.bwa_command();
         command
             .args(["mem", "-v", "1", "-t"])
             .arg(self.config.max_nthreads.max(1).to_string());

@@ -45,7 +45,7 @@ jobs:
       - name: Build the release launcher
         run: |
           rustup update stable --no-self-update
-          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades --bin spades-bwa
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades
 
       - name: Compare with pinned upstream outputs
         run: |

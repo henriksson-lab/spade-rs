@@ -52,7 +52,17 @@ pub fn run_cli<T>(
     parse: impl FnOnce(std::iter::Skip<std::env::ArgsOs>) -> io::Result<Option<T>>,
     run: impl FnOnce(T) -> io::Result<()>,
 ) -> ExitCode {
-    let args = match parse(std::env::args_os().skip(1)) {
+    run_cli_from(std::env::args_os().skip(1), usage, parse, run)
+}
+
+#[doc(hidden)]
+pub fn run_cli_from<T, I: Iterator<Item = OsString>>(
+    argv: I,
+    usage: &str,
+    parse: impl FnOnce(I) -> io::Result<Option<T>>,
+    run: impl FnOnce(T) -> io::Result<()>,
+) -> ExitCode {
+    let args = match parse(argv) {
         Ok(Some(args)) => args,
         Ok(None) => {
             println!("{usage}");

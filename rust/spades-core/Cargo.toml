@@ -3,6 +3,7 @@ name = "spades-core"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-only"
+autobins = false
 
 [dependencies]
 bytemuck = "1.25.2"
@@ -25,14 +26,3 @@ cc = "1"
 [features]
 expensive-checks = []
 mpi = []
-
-[[bin]]
-name = "spades-hpc"
-path = "src/bin/spades-hpc.rs"
-required-features = ["mpi"]
-
-[[bin]]
-name = "spades-bwa"
-path = "src/bin/spades-bwa.rs"
-test = false
-bench = false

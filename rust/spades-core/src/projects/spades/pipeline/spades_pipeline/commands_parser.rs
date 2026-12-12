@@ -54,19 +54,25 @@ impl Command {
         }
     }
 
-    fn to_list_with(&self, spades_core: &str) -> Vec<String> {
-        let mut words = Vec::with_capacity(self.args.len() + 1);
-        words.push(self.path.replace("{spades_core}", spades_core));
+    fn to_list_with(&self, subcommand: &str) -> Vec<String> {
+        let mut words = Vec::with_capacity(self.args.len() + 2);
+        if self.path.contains("{spades_core}") {
+            let executable = format!("spades{}", std::env::consts::EXE_SUFFIX);
+            words.push(self.path.replace("{spades_core}", &executable));
+            words.push(subcommand.into());
+        } else {
+            words.push(self.path.clone());
+        }
         words.extend_from_slice(&self.args);
         words
     }
 
     pub fn to_list(&self) -> Vec<String> {
-        self.to_list_with("spades-core")
+        self.to_list_with("core")
     }
 
     pub fn to_mpi_list(&self) -> Vec<String> {
-        self.to_list_with("spades-hpc")
+        self.to_list_with("hpc")
     }
 
     pub fn sh_str(&self) -> String {
@@ -83,8 +89,12 @@ impl Command {
 
     fn to_dict(&self, mpi: bool) -> Self {
         let mut record = self.clone();
-        let core = if mpi { "spades-hpc" } else { "spades-core" };
-        record.path = record.path.replace("{spades_core}", core);
+        if record.path.contains("{spades_core}") {
+            let subcommand = if mpi { "hpc" } else { "core" };
+            let mut invocation = self.to_list_with(subcommand).into_iter();
+            record.path = invocation.next().expect("command executable");
+            record.args = invocation.collect();
+        }
         record
     }
 }

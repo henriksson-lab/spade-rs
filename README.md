@@ -4,25 +4,20 @@ This repository ports SPAdes `4.4.0-dev` from upstream revision `76a8a75d7d50ac8
 
 The [proposed library API](LIBRARY_API.md) includes Rust examples for file-backed and custom read sources, in-memory results, and caller-provided output sinks.
 
-## Compatibility with upstream
+## Command line
 
-The compatibility target is the pinned upstream assembly behavior, including output ordering. Each upstream function normally has a corresponding Rust function and source file. The clap argument parser is a structural exception. It uses Rust’s CLI library while preserving upstream flags, defaults, and workflow entry points. The [real-data checks](tests/real-data/README.md) describe the fixtures and exact artifacts compared.
+The workspace builds one executable, `spades`. Assembly uses the existing options, such as `spades --meta`. Standalone tools are subcommands, such as `spades hammer`, `spades kmercount`, and `spades bwa`. Run `spades --help` for the list. Former standalone names also work as subcommand aliases where the spelling changed. Build with Cargo's `mpi` feature to enable `spades hpc` in the same executable.
 
-Different C++ and Rust library implementations may require different representations. For example, Rust graph ID storage uses `Vec<Option<T>>` to represent empty slots safely. That changes allocation and storage layout while preserving ID assignment and lookups of valid graph IDs. Where container or sort order affects results, the order is part of the behavior to preserve. Bounded path search and equal-length bridge selection reproduce the Linux libstdc++ sort’s tie order because it affects which candidates SPAdes can select. That implementation matched native `std::sort` on 1,204 input sets with tied keys. Other C++ standard libraries may choose a different order for equal keys.
+## TODO for self-contained execution and WebAssembly
 
-After restoring that tie order and the upstream paired-info cache key, the Linux eight-thread BMock12 run matched all 17 checked artifacts byte for byte against the pinned upstream run.
+The goal is a self-contained SPAdes executable and a WebAssembly build of the assembly library. Packaging all tools in `spades` is the first step. Local runs still launch subprocesses of the same executable, and several algorithms still use native code.
 
-Library entry points should return errors for invalid input, unsupported operations, and recoverable failures so callers can handle them in their own process.
+- [ ] **Run local stages in process.** Route local `--internal-stage` subprocesses through the existing library dispatcher. This covers read correction with BayesHammer or IonHammer, assembly, compression, file preparation, and output processing. Keep memory limits and errors scoped to the run.
+- [ ] **Replace the BWA command boundary and native BWA dependency.** Mismatch polishing launches `spades bwa index` and `spades bwa mem`. Other mapping paths also use BWA through FFI. Provide in-process Rust operations for both uses, preserve alignment and polishing behavior, and keep `spades bwa` as a CLI front end. This also removes the target zlib dependency used by vendored BWA.
+- [ ] **Port the remaining C and C++ helpers.** The current build links Edlib, BooPHF, GQF, NLopt, Boost Math, SPOA, SSW, and HMMER/Easel. Replace each dependency with a Rust implementation and check output and performance parity. Replace BooPHF’s GCC/OpenMP execution with Rust threading. [Native build inventory](rust/spades-core/build.rs)
+- [ ] **Give optional host integrations explicit boundaries.** Distributed runs use the native MPI runtime and `mpiexec` or Slurm’s `sbatch` and `srun`. Grid profiling can launch Valgrind. SRA input can load the system NCBI NGS library. Keep these capabilities optional and return an error when the selected target lacks the needed integration. Provide a portable SRA reader before offering SRA input in WebAssembly.
+- [ ] **Make scratch and execution portable.** Replace direct assumptions about temporary files, memory mapping, native threads, and process memory limits with explicit backends. Provide a single-threaded WebAssembly path and in-memory input, scratch, and output for browsers. A WASI CLI can also use directories supplied by the host. Read bundled configurations and profiles directly from memory where their consumers support it.
 
-### Optional stage diagnostics
+Verify a local WebAssembly assembly run against pinned upstream outputs. Keep the 1- and 8-thread native performance checks as platform-specific implementations are replaced.
 
-Pass `--stage-diagnostics` to log the corrected-nucleotide count, the simplification summary, gaps remaining after path polishing, and RNA gene and isoform totals. Each report is emitted when its stage runs. The option is off by default and can also be enabled with `stage_diagnostics true` in a standalone assembly config.
-
-### Known behavior differences
-
-| Area | Difference | Reason or status |
-| --- | --- | --- |
-| Stage diagnostics | Upstream emits stage summaries according to its logger settings. The Rust CLI makes the restored reports opt-in with `--stage-diagnostics`. | Keeps the default CLI output concise and makes the additional stage details available on demand. |
-| Direct graph indexing | Rust materializes packed k-mers for BooPHF. Upstream regenerates keys from a lazy graph iterator. | Packed slices give the Rust-to-C++ adapter stable input ranges without passing Rust graph iterators across the boundary. They also add scratch memory proportional to the keys. The isolated runtime and peak-memory tradeoff remains unverified. [Rust](rust/spades-core/src/common/assembly_graph/index/edge_index_builders.rs) · [Upstream](spades/src/common/assembly_graph/index/edge_index_builders.hpp) |
-
-Document future behavior changes here with the affected inputs or interfaces, the upstream behavior, the reason for the change, and the evidence available. A discretionary implementation change requires equivalent behavior and equal or better measured performance on the affected path. Keep unresolved differences visible until they are restored or explicitly accepted.
+See [compatibility with upstream](COMPATIBILITY.md) for parity results, optional stage diagnostics, and known behavior differences.

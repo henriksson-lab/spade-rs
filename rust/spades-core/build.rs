@@ -327,7 +327,9 @@ fn build_bwa(upstream: &Path, include: &Path) {
     println!("cargo:rerun-if-changed={}", bridge.display());
 
     let mut bwa = cc::Build::new();
-    bwa.include(include).file(bridge);
+    bwa.include(include)
+        .file(bridge)
+        .define("main", "spades_bwa_main");
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     if windows {
         let compatibility = Path::new("native/windows");
@@ -364,7 +366,7 @@ fn build_bwa(upstream: &Path, include: &Path) {
         "rle.c",
         "kstring.c",
         // The vendored CMake executable shares the library objects above.
-        // Its main archive member is selected only by the spades-bwa binary.
+        // The CLI calls the renamed entry point for the BWA subcommand.
         "main.c",
         "fastmap.c",
         "pemerge.c",

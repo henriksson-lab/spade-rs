@@ -33,6 +33,33 @@ The entry points return typed errors for invalid options, input failures, unsupp
 
 ## Examples
 
+### Start with a `Vec` of reads
+
+The convenience adapters accept sequences implementing `AsRef<[u8]>`, such as `Vec<u8>` and `&[u8]`. They turn an iterator of sequences or intact pairs into batches and assume qualities are absent. They can borrow an existing collection or consume it. A flat vector is a single-end library. Use a vector of pairs when mate identity is available.
+
+```rust,ignore
+use spades_core::assembly::{
+    Assembly, AssemblyError, AssemblyOptions, Library, Orientation, ReadDataset, assemble,
+};
+
+fn assemble_reads(reads: Vec<Vec<u8>>) -> Result<Assembly, AssemblyError> {
+    let dataset = ReadDataset::new().with_library(Library::single_end_from_iter(reads));
+    assemble(&AssemblyOptions::isolate().with_threads(8), dataset)
+}
+
+fn assemble_metagenome(
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<Assembly, AssemblyError> {
+    let dataset = ReadDataset::new().with_library(Library::paired_end_from_iter(
+        Orientation::Fr,
+        pairs,
+    ));
+    assemble(&AssemblyOptions::meta().with_threads(8), dataset)
+}
+```
+
+An existing vector is convenient for small inputs. Holding the whole read set as individually allocated vectors can increase peak RSS while SPAdes builds its packed replay store. For larger inputs, use the FASTQ adapter or fill batches from a streaming source. Both use the same assembly stages as the vector adapter.
+
 ### Paired FASTQ files in, contigs in memory
 
 ```rust,ignore
@@ -58,7 +85,7 @@ fn assemble_files() -> Result<Assembly, AssemblyError> {
 
 ### Read pairs from a database cursor, results sent to an application sink
 
-In this example, the caller's cursor yields a pair of raw base slices as owned byte buffers. A columnar reader can fill the same batch directly from borrowed column data.
+In this example, the caller's cursor yields a pair of owned base buffers. A columnar reader can fill the same batch directly from borrowed column data.
 
 ```rust,ignore
 use std::io;
@@ -94,6 +121,20 @@ fn assemble_cursor(
     assemble_into(&options, reads, save_record)
 }
 ```
+
+## SPAdes modes
+
+Use the same typed mode selection, configuration overlays, k-mer scheduling, input validation, and stage planning in the library and the CLI. `AssemblyOptions::meta()` selects the metaSPAdes preset associated with `--meta`. It works with the same input adapters and output sink as `AssemblyOptions::isolate()`. The first compatibility target for each is the matching CLI assembly-only run at 1 and 8 threads. Add read correction separately and compare it as part of end-to-end runs once exposed.
+
+| Mode | Proposed library coverage |
+| --- | --- |
+| Isolate and metaSPAdes | First presets. Start with short-read inputs, including paired-end reads for metaSPAdes. Return contigs and scaffolds in CLI order. Expose additional supported library kinds as their input adapters and parity checks land. |
+| Standard SPAdes, single-cell, large-genome | Reuse the same input and output types. Enable each preset after checking its schedule, settings, and output against the corresponding CLI workflow. |
+| rnaSPAdes | Add typed transcript products, including the filtered sets, with existing transcript names and ordering. The caller can select the products it needs. |
+| plasmidSPAdes, metaplasmidSPAdes, metaviralSPAdes, rnaviralSPAdes | Reuse the assembly entry points and add the mode-specific product kinds where needed. Keep the upstream selection rules, including circular and linear outputs where applicable. |
+| biosyntheticSPAdes, coronaSPAdes, sewage and combined modes | Expose the mode-specific inputs and products explicitly, such as profile sets, lineage matrices, domain results, and lineage reports. These may require additional output types beyond sequence records. |
+
+Validate the mode, library composition, and requested products before consuming a one-shot source. Return an explicit unsupported error for modes, library kinds, or products that have yet to be exposed through the library. Existing CLI support and parity results are the reference for each addition. [Mode parity results](PORTING_STATUS.md)
 
 ## Scratch and output storage
 

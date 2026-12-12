@@ -28,6 +28,7 @@ pub struct CorrectorConfig {
     pub max_nthreads: usize,
     pub strat: Strategy,
     pub bwa: PathBuf,
+    pub bwa_subcommand: bool,
     pub log_filename: PathBuf,
 }
 
@@ -44,6 +45,8 @@ struct ConfigFile {
     strategy: Strategy,
     #[serde(default = "current_directory")]
     bwa: PathBuf,
+    #[serde(default)]
+    bwa_subcommand: bool,
     #[serde(default = "current_directory")]
     log_filename: PathBuf,
 }
@@ -74,6 +77,7 @@ impl CorrectorConfig {
             max_nthreads: file.max_nthreads.min(available),
             strat: file.strategy,
             bwa: file.bwa,
+            bwa_subcommand: file.bwa_subcommand,
             log_filename: file.log_filename,
         })
     }

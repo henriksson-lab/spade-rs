@@ -4,7 +4,7 @@
 // All Rights Reserved. See upstream LICENSE for details.
 
 use std::{
-    env, fs,
+    fs,
     io::{self, Write},
     path::{self, Path, PathBuf},
 };
@@ -46,8 +46,6 @@ const SEWAGE_MATRIX: (&str, &[u8]) = asset!("sewage", "usher_barcodes.csv");
 pub struct RuntimeResources {
     pub hmm_paths: Vec<PathBuf>,
     pub sewage_matrix: Option<PathBuf>,
-    pub bwa: Option<PathBuf>,
-    pub mpi: Option<PathBuf>,
     pub binary_dir: PathBuf,
 }
 
@@ -120,27 +118,7 @@ impl RuntimeResources {
         Ok(Self {
             hmm_paths,
             sewage_matrix,
-            bwa: find_companion(&binary_dir, "spades-bwa"),
-            mpi: find_companion(&binary_dir, "spades-hpc"),
             binary_dir,
-        })
-    }
-
-    pub fn require_bwa(&self) -> io::Result<&Path> {
-        self.bwa.as_deref().ok_or_else(|| {
-            missing_resource(
-                "companion executable (looked beside SPAdes and on PATH)",
-                "spades-bwa",
-            )
-        })
-    }
-
-    pub fn require_mpi(&self) -> io::Result<&Path> {
-        self.mpi.as_deref().ok_or_else(|| {
-            missing_resource(
-                "companion executable (looked beside SPAdes and on PATH)",
-                "spades-hpc",
-            )
         })
     }
 }
@@ -188,30 +166,4 @@ fn materialize(directory: &Path, (name, bytes): (&str, &[u8])) -> io::Result<Pat
     temporary.write_all(bytes)?;
     temporary.persist(&path).map_err(|error| error.error)?;
     Ok(path)
-}
-
-fn find_companion(directory: &Path, name: &str) -> Option<PathBuf> {
-    let name = format!("{name}{}", env::consts::EXE_SUFFIX);
-    let sibling = directory.join(&name);
-    if is_executable(&sibling) {
-        return Some(sibling);
-    }
-    env::split_paths(&env::var_os("PATH")?)
-        .map(|directory| directory.join(&name))
-        .find(|path| is_executable(path))
-        .and_then(|path| path::absolute(path).ok())
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    metadata.is_file()
 }

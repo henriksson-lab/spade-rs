@@ -73,7 +73,12 @@ fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
     ) && options.stages.assemble()
         && !options.execution.only_generate_config.unwrap_or_default()
     {
-        resources.require_mpi()?;
+        if !cfg!(feature = "mpi") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this SPAdes build requires the mpi feature for distributed assembly",
+            ));
+        }
     }
     let resume = options.resume != ResumeMode::Fresh;
     let log_file = options.output_dir.join("spades.log");
@@ -95,8 +100,8 @@ fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
         binary_dir: &resources.binary_dir,
         hmm_paths: &resources.hmm_paths,
         sewage_matrix: resources.sewage_matrix.as_deref(),
-        bwa: resources.bwa.as_deref(),
-        mpi: resources.mpi.as_deref(),
+        bwa: None,
+        mpi: None,
         argv: Some(&invocation.normalized_argv),
     };
     match spades::run_without_finish_banner(&options, &runtime, &mut log) {
@@ -171,12 +176,25 @@ fn exit_on_error(error: io::Error) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = env::args_os().collect();
+    let mut args: Vec<OsString> = env::args_os().collect();
     if args
         .get(1)
         .is_some_and(|argument| argument == "--internal-stage")
     {
         return internal_stage(&args).map_or_else(exit_on_error, |()| ExitCode::SUCCESS);
+    }
+    if let Some(dispatch) = args
+        .get(1)
+        .and_then(|name| spades_cli::tools::resolve(name))
+    {
+        args.drain(..2);
+        return dispatch(args.into_iter());
+    }
+    if let [_, help, tool] = args.as_slice()
+        && help == "help"
+        && let Some(dispatch) = spades_cli::tools::resolve(tool)
+    {
+        return dispatch(vec!["--help".into()].into_iter());
     }
     let invocation = match spades_cli::resolve_from_with_status(args) {
         Ok(invocation) => invocation,

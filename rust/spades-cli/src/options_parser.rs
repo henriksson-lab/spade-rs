@@ -167,7 +167,7 @@ fn toggle(
 
 /// The declarative command can be used to display help and export completions.
 pub fn command() -> Command {
-    make_command(false, false)
+    crate::tools::add_subcommands(make_command(false, false))
 }
 
 fn make_command(show_hidden: bool, restored: bool) -> Command {
@@ -181,7 +181,7 @@ fn make_command(show_hidden: bool, restored: bool) -> Command {
         .version(VERSION.trim())
         .disable_version_flag(true)
         .about("SPAdes genome assembler")
-        .override_usage("spades [OPTIONS] -o <DIR>")
+        .override_usage("spades [OPTIONS] -o <DIR>\n       spades <COMMAND> [ARGS]")
         .disable_help_subcommand(true)
         .arg(
             Arg::new("version")
@@ -547,7 +547,7 @@ pub(crate) fn parse_from_with_status(
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let help_hidden = args.iter().skip(1).any(|arg| arg == "--help-hidden");
     if args.len() <= 1 || help_hidden {
-        let mut command = make_command(help_hidden, false);
+        let mut command = crate::tools::add_subcommands(make_command(help_hidden, false));
         return Err(clap::Error::raw(
             ErrorKind::DisplayHelp,
             command.render_long_help().to_string(),

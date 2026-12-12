@@ -232,15 +232,22 @@ fn mpi_assembly_argv(
     runtime: &Runtime<'_>,
     paths: &[PathBuf],
 ) -> io::Result<(String, Vec<String>)> {
-    let path = runtime
-        .mpi
-        .map(Path::to_owned)
-        .unwrap_or_else(|| runtime.binary_dir.join("spades-hpc"));
-    let args = paths
-        .iter()
-        .map(|path| path_arg(path))
-        .collect::<io::Result<_>>()?;
+    let (path, mut args) = match runtime.mpi {
+        Some(path) => (path.to_owned(), Vec::new()),
+        None => (launcher_path(runtime), vec!["hpc".into()]),
+    };
+    for path in paths {
+        args.push(path_arg(path)?);
+    }
     Ok((path_arg(&path)?, args))
+}
+
+fn launcher_path(runtime: &Runtime<'_>) -> PathBuf {
+    runtime.executable.map(Path::to_owned).unwrap_or_else(|| {
+        runtime
+            .binary_dir
+            .join(format!("spades{}", std::env::consts::EXE_SUFFIX))
+    })
 }
 
 impl<'a> Plan<'a> {
@@ -362,8 +369,7 @@ impl<'a> Plan<'a> {
         let primary = if engine == GridEngine::SaveYaml
             && execution.only_generate_config.unwrap_or_default()
         {
-            // The upstream pre-execution dump names spades-hpc. Its save_yaml
-            // executor replaces that dump only when it runs.
+            // The upstream pre-execution dump selects the MPI assembly entry point.
             mpi_primary = self.commands.clone();
             for command in &mut mpi_primary {
                 if let Some(Action::Assemble(paths)) =
@@ -600,19 +606,20 @@ fn add_mismatch_correction(
 ) -> io::Result<()> {
     let options = plan.options;
     if options.correction.mismatch_correction.unwrap_or_default() {
-        let bwa = runtime.bwa.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "spades-bwa is required for mismatch correction",
-            )
-        })?;
+        let bundled_bwa = runtime.bwa.is_none();
+        let bwa = runtime
+            .bwa
+            .map(Path::to_owned)
+            .unwrap_or_else(|| launcher_path(runtime));
         if let Some(correction) = CorrectionStage::new(
             options,
             files,
             input_dataset,
-            bwa,
+            &bwa,
             options.execution.configs_dir.as_deref(),
-        ) {
+        )
+        .map(|stage| stage.with_bwa_subcommand(bundled_bwa))
+        {
             plan.marker("Mismatch correction", correction_stage::STAGE_START);
             for (index, iteration) in correction.iterations.iter().enumerate() {
                 let prepared =
