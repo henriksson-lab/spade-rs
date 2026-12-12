@@ -172,7 +172,7 @@ pub fn simplify(
         Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
             graph,
             CoverageUpperBound::new(low_coverage_threshold),
-            info.chunk_cnt(),
+            info.parallel_chunks(),
             edge_handler(),
             true,
             CoverageComparator::priority,

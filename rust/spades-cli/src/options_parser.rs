@@ -387,6 +387,13 @@ fn make_command(show_hidden: bool, restored: bool) -> Command {
     );
     let cmd = toggle(
         cmd,
+        "stage-diagnostics",
+        "Log assembly stage summaries and path diagnostics",
+        false,
+        restored,
+    );
+    let cmd = toggle(
+        cmd,
         "mismatch-correction",
         "Correct mismatches and short indels",
         !show_hidden,
@@ -1049,6 +1056,7 @@ fn execution_options(
         memory_gib: positive_integer(matches, "memory")?,
         checkpoints,
         developer_mode,
+        stage_diagnostics: bool_override(matches, "stage-diagnostics"),
         time_tracer: optional_flag(matches, "trace-time"),
         read_buffer_size: last(matches, "read-buffer-size"),
         only_generate_config: optional_flag(matches, "only-generate-config"),

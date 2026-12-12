@@ -206,6 +206,7 @@ fn apply_restart_overrides(resolved: &mut WorkflowOptions, request: &WorkflowOpt
         memory_gib,
         checkpoints,
         developer_mode,
+        stage_diagnostics,
         time_tracer,
         read_buffer_size,
         only_generate_config,
@@ -347,6 +348,7 @@ fn normalized_argv(program: &str, options: &WorkflowOptions) -> ParseResult<Vec<
         push_value(&mut argv, "checkpoints", value);
     }
     push_toggle(&mut argv, "debug", execution.developer_mode);
+    push_toggle(&mut argv, "stage-diagnostics", execution.stage_diagnostics);
     push_flag(&mut argv, "trace-time", execution.time_tracer);
     push_flag(
         &mut argv,

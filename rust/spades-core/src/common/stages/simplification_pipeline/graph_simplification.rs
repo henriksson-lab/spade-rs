@@ -241,9 +241,9 @@ use crate::common::assembly_graph::{
         detail_coverage::FlankingCoverage,
         edge_removal::{EdgeRemovalHandler, EdgeRemover},
         parallel_processing::{
-            AlgoPtr, DisconnectionAlgorithm, LoopedAlgorithm, ParallelEdgeRemovingAlgorithm,
-            ParallelInterestingElementFinder, PersistentAlgorithmBase,
-            PersistentProcessingAlgorithm, ProcessingHooks,
+            AlgoPtr, DisconnectionAlgorithm, LoopedAlgorithm, ParallelChunks,
+            ParallelEdgeRemovingAlgorithm, ParallelInterestingElementFinder,
+            PersistentAlgorithmBase, PersistentProcessingAlgorithm, ProcessingHooks,
         },
     },
 };
@@ -255,7 +255,7 @@ pub type EdgeCallback<'a> = dyn FnMut(&PositionGraph, EdgeId) -> bool + 'a;
 
 pub struct LowCoverageEdgeRemovingAlgorithm<'a> {
     base: PersistentProcessingAlgorithm<EdgeId, u64>,
-    chunks: usize,
+    chunks: ParallelChunks,
     initial_condition: ParsedCondition,
     hooks: LowCoverageRemoval<'a>,
 }
@@ -331,7 +331,7 @@ impl<'a> LowCoverageEdgeRemovingAlgorithm<'a> {
                 CoverageComparator::priority,
                 track_changes,
             ),
-            chunks: settings.chunk_cnt(),
+            chunks: settings.parallel_chunks(),
             initial_condition,
             hooks: LowCoverageRemoval {
                 condition: condition.to_owned(),
@@ -406,7 +406,7 @@ pub fn self_conjugate_edge_remover_instance<'a>(
     Ok(Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
         graph,
         predicate,
-        settings.chunk_cnt(),
+        settings.parallel_chunks(),
         removal_handler,
         true,
         |_, _| (),
@@ -425,7 +425,7 @@ pub fn tip_clipper_with_condition<'a>(
     Box::new(ParallelEdgeRemovingAlgorithm::new(
         graph,
         add_tip_condition(condition),
-        settings.chunk_cnt(),
+        settings.parallel_chunks(),
         removal_handler,
         true,
         PositionGraph::edge_length,
@@ -508,7 +508,7 @@ pub fn isolated_edge_remover_instance<'a>(
     Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
         graph,
         condition,
-        settings.chunk_cnt(),
+        settings.parallel_chunks(),
         removal_handler,
         true,
         |_, _| (),
@@ -537,7 +537,7 @@ pub fn low_flank_disconnector_instance<'a>(
     Some(Box::new(DisconnectionAlgorithm::new(
         graph,
         condition,
-        settings.chunk_cnt(),
+        settings.parallel_chunks(),
         removal_handler,
         |_, _| (),
         true,
@@ -579,7 +579,7 @@ pub fn dead_end_instance<'a>(
     Ok(Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
         graph,
         add_dead_end_condition(parsed),
-        settings.chunk_cnt(),
+        settings.parallel_chunks(),
         removal_handler,
         true,
         PositionGraph::edge_length,
@@ -639,7 +639,7 @@ pub fn br_instance<'a>(
     if config.parallel {
         Some(Box::new(ParallelBulgeRemover::new(
             graph,
-            settings.chunk_cnt(),
+            settings.parallel_chunks(),
             config.buff_size,
             config.buff_cov_diff,
             config.buff_cov_rel_diff,
@@ -651,7 +651,7 @@ pub fn br_instance<'a>(
     } else {
         Some(Box::new(BulgeRemover::new(
             graph,
-            settings.chunk_cnt(),
+            settings.parallel_chunks(),
             analyzer,
             keep_condition,
             removal_handler,
@@ -701,7 +701,7 @@ pub fn relative_ec_remover_instance<'a>(
     Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
         graph,
         condition,
-        info.chunk_cnt(),
+        info.parallel_chunks(),
         removal_handler,
         true,
         |_, _| (),
@@ -742,7 +742,7 @@ pub fn relative_coverage_component_remover_instance<'a>(
     };
     Some(Box::new(RelativeCoverageComponentRemover::new(
         graph,
-        info.chunk_cnt(),
+        info.parallel_chunks(),
         flanking_coverage,
         config.coverage_gap,
         (info.read_length() as f64 * config.length_coeff) as usize,
@@ -780,7 +780,7 @@ pub fn relatively_low_coverage_disconnector_instance<'a>(
     Some(Box::new(DisconnectionAlgorithm::new(
         graph,
         condition,
-        info.chunk_cnt(),
+        info.parallel_chunks(),
         removal_handler,
         |_, _| (),
         true,
@@ -809,7 +809,7 @@ pub fn complex_br_instance<'a>(
         length,
         config.max_length_difference,
         restricted_edges,
-        info.chunk_cnt(),
+        info.parallel_chunks(),
     )))
 }
 
@@ -837,7 +837,7 @@ pub fn complex_tip_clipper_instance<'a>(
         config.max_relative_coverage,
         config.max_edge_len,
         parser.max_length_bound(),
-        info.chunk_cnt(),
+        info.parallel_chunks(),
         removal_handler,
     ))))
 }
@@ -902,7 +902,7 @@ pub fn low_coverage_edge_remover_instance<'a>(
     Ok(Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
         graph,
         CoverageUpperBound::new(threshold),
-        info.chunk_cnt(),
+        info.parallel_chunks(),
         None,
         true,
         CoverageComparator::priority,

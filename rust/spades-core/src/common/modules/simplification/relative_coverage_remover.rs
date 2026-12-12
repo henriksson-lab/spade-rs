@@ -15,7 +15,8 @@ use crate::common::assembly_graph::graph_support::edge_removal::{
     ComponentRemovalHandler, ComponentRemover,
 };
 use crate::common::assembly_graph::graph_support::parallel_processing::{
-    ParallelInterestingElementFinder, PersistentAlgorithmBase, PersistentProcessingAlgorithm,
+    ParallelChunks, ParallelInterestingElementFinder, PersistentAlgorithmBase,
+    PersistentProcessingAlgorithm,
 };
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 use crate::common::math::xmath;
@@ -668,14 +669,14 @@ use component_remover::{RelativeComponentPictureWriter, RelativeCovComponentFind
 pub struct RelativeCoverageComponentRemover<'a> {
     base: PersistentProcessingAlgorithm<EdgeId, u64>,
     finder: RelativeCovComponentFinder<'a>,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     removal_handler: Option<Box<ComponentRemovalHandler<'a>>>,
 }
 
 impl<'a> RelativeCoverageComponentRemover<'a> {
     pub fn new(
         graph: &mut Graph,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         flanking_cov: FlankingCoverage,
         min_coverage_gap: f64,
         length_bound: usize,
@@ -685,7 +686,7 @@ impl<'a> RelativeCoverageComponentRemover<'a> {
         removal_handler: Option<Box<ComponentRemovalHandler<'a>>>,
         vertex_count_limit: usize,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(
                 graph,
@@ -702,7 +703,7 @@ impl<'a> RelativeCoverageComponentRemover<'a> {
                 max_coverage,
                 vertex_count_limit,
             ),
-            chunk_count,
+            chunks,
             removal_handler,
         }
     }
@@ -742,7 +743,7 @@ impl PersistentAlgorithmBase for RelativeCoverageComponentRemover<'_> {
         let finder = &self.finder;
         let candidates = ParallelInterestingElementFinder::new(
             |graph: &PositionGraph, edge| finder.find(graph, edge).is_some(),
-            self.chunk_count,
+            self.chunks,
         );
         let handler = &mut self.removal_handler;
         self.base.run(

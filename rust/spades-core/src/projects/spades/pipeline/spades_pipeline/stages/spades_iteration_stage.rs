@@ -5,10 +5,11 @@
 
 use std::{
     fs, io,
+    io::Write,
     path::{Path, PathBuf},
 };
 
-use crate::common::pipeline::stage::Checkpoints;
+use crate::common::{configs::config_common::InfoTree, pipeline::stage::Checkpoints};
 
 use super::super::{
     options_storage::{
@@ -199,6 +200,14 @@ impl IterationStage {
         }
         if let Some(path) = &assembly.series_analysis {
             parameters.push(("series_analysis", info_path(path)?));
+        }
+        if let Some(enabled) = execution.stage_diagnostics {
+            if InfoTree::from_path(filename)?.contains_direct("stage_diagnostics") {
+                parameters.push(("stage_diagnostics", value(enabled)));
+            } else {
+                let mut file = fs::OpenOptions::new().append(true).open(filename)?;
+                writeln!(file, "\nstage_diagnostics {}", bool_to_str(enabled))?;
+            }
         }
         substitute_params(filename, parameters)
     }

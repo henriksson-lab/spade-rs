@@ -486,7 +486,11 @@ impl<C: ConstructionContext> AssemblyStage<C> for MismatchCorrection {
     }
     fn run(&mut self, context: &mut C, _: Option<&str>, _: &SavesPolicy) -> io::Result<()> {
         ensure_basic_mapping(context.graph_pack_mut(), true)?;
-        MismatchShallNotPass::new(&MapLibFunc, 2.0, 0).parallel_stop_all_mismatches(context, 1)?;
+        let corrected = MismatchShallNotPass::new(&MapLibFunc, 2.0, 0)
+            .parallel_stop_all_mismatches(context, 1)?;
+        if context.launch_info().stage_diagnostics {
+            eprintln!("Corrected {corrected} nucleotides");
+        }
         Ok(())
     }
 }

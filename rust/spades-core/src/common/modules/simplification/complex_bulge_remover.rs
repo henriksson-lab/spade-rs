@@ -20,8 +20,8 @@ use crate::common::assembly_graph::core::graph::{EdgeId, Graph, VertexId};
 use crate::common::assembly_graph::core::graph_iterators::{SmartEdgeSet, SmartSetIterator};
 use crate::common::assembly_graph::graph_support::basic_vertex_conditions::VertexCondition;
 use crate::common::assembly_graph::graph_support::parallel_processing::{
-    ParallelInterestingElementFinder, PersistentAlgorithmBase, PersistentProcessingAlgorithm,
-    ProcessingHooks,
+    ParallelChunks, ParallelInterestingElementFinder, PersistentAlgorithmBase,
+    PersistentProcessingAlgorithm, ProcessingHooks,
 };
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 use crate::common::sequence::range::Range;
@@ -1046,7 +1046,7 @@ impl ProcessingHooks<VertexId> for ComplexBulgeProcessor<'_> {
 pub struct ComplexBulgeRemover<'a> {
     base: PersistentProcessingAlgorithm<VertexId>,
     processor: ComplexBulgeProcessor<'a>,
-    chunk_count: usize,
+    chunks: ParallelChunks,
 }
 
 impl<'a> ComplexBulgeRemover<'a> {
@@ -1055,9 +1055,9 @@ impl<'a> ComplexBulgeRemover<'a> {
         max_length: usize,
         length_diff: usize,
         protected_edges: Option<&'a SmartEdgeSet>,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(graph, false, |_, _| (), false),
             processor: ComplexBulgeProcessor {
@@ -1065,7 +1065,7 @@ impl<'a> ComplexBulgeRemover<'a> {
                 protected_edges,
                 pictures: None,
             },
-            chunk_count,
+            chunks,
         }
     }
 
@@ -1094,7 +1094,7 @@ impl PersistentAlgorithmBase for ComplexBulgeRemover<'_> {
         );
         let finder = ParallelInterestingElementFinder::new(
             |graph: &PositionGraph, vertex| candidate_finder.check(graph, vertex),
-            self.chunk_count,
+            self.chunks,
         );
         self.base.run(
             graph,

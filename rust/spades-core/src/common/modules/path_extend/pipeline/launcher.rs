@@ -246,17 +246,30 @@ impl<'a, 'p, 'g> LauncherRun<'a, 'p, 'g> {
         }
     }
 
-    fn write_paths(&self, paths: &PathContainer, filename: &Path) -> io::Result<()> {
+    fn write_paths(
+        &self,
+        paths: &PathContainer,
+        filename: &Path,
+        report_stats: bool,
+    ) -> io::Result<()> {
         let names = make_contig_name_generator(self.params.mode, self.pack);
-        ContigWriter::with_name_generator(&self.pack.graph, names)
-            .output_paths_to_file(paths, filename)
+        let mut writer = ContigWriter::with_name_generator(&self.pack.graph, names);
+        writer.output_paths_to_file(paths, filename)?;
+        if report_stats {
+            writer.print_stats(|message| eprintln!("{message}"));
+        }
+        Ok(())
     }
 
     fn debug_output_paths(&self, paths: &PathContainer, name: &str) -> io::Result<()> {
         if !self.params.pe_cfg.debug_output {
             return Ok(());
         }
-        self.write_paths(paths, &self.params.etc_dir.join(format!("{name}.fasta")))?;
+        self.write_paths(
+            paths,
+            &self.params.etc_dir.join(format!("{name}.fasta")),
+            false,
+        )?;
         if self.params.pe_cfg.output.write_paths {
             let mut stream = BufWriter::new(File::create(
                 self.params.etc_dir.join(format!("{name}.dat")),
@@ -372,7 +385,11 @@ impl<'a, 'p, 'g> LauncherRun<'a, 'p, 'g> {
                 )));
             }
         }
-        let mut result = PathPolisher::new(graph, closers).polish_paths(paths);
+        let polisher = PathPolisher::new(graph, closers);
+        let mut result = polisher.polish_paths(paths);
+        if self.params.stage_diagnostics {
+            polisher.info_about_gaps(&result, |message| eprintln!("{message}"));
+        }
         result.sort_by_length(true);
         result
     }
@@ -396,6 +413,7 @@ impl<'a, 'p, 'g> LauncherRun<'a, 'p, 'g> {
                         .params
                         .output_dir
                         .join(format!("{name}_filtered_final_paths.fasta")),
+                    self.params.stage_diagnostics,
                 )?;
             }
         }
@@ -709,6 +727,7 @@ impl<'a, 'p, 'g> LauncherRun<'a, 'p, 'g> {
             self.write_paths(
                 &fl_paths,
                 &self.params.output_dir.join("fl_transcripts.fasta"),
+                false,
             )?;
         }
         let mut seeds = PathExtendResolver::new(&self.pack.graph).make_simple_seeds();

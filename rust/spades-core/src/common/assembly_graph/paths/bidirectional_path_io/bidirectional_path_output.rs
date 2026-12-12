@@ -447,4 +447,8 @@ impl<'g, 'n> ContigWriter<'g, 'n> {
     ) -> io::Result<()> {
         self.output_paths_with_writer(paths, Self::basic_fasta_writer(filename))
     }
+
+    pub fn print_stats(&self, mut emit: impl FnMut(&str)) {
+        self.name_generator.print_stats(&mut emit);
+    }
 }

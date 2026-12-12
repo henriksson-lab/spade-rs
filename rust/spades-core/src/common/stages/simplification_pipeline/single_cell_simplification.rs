@@ -173,7 +173,7 @@ pub fn remove_hidden_ec(
     }
     let mut remover = HiddenEcRemover::new(
         graph,
-        info.chunk_cnt(),
+        info.parallel_chunks(),
         flanking_coverage,
         config.uniqueness_length,
         config.unreliability_threshold,

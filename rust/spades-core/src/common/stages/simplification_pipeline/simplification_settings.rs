@@ -3,7 +3,10 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
-use crate::common::{configs::launch_info::PipelineType, math::xmath};
+use crate::common::{
+    assembly_graph::graph_support::parallel_processing::ParallelChunks,
+    configs::launch_info::PipelineType, math::xmath,
+};
 
 pub struct LengthThresholdFinder;
 
@@ -35,7 +38,7 @@ pub struct SimplifInfoContainer {
     detected_mean_coverage: Option<f64>,
     detected_coverage_bound: Option<f64>,
     main_iteration: bool,
-    chunk_cnt: Option<usize>,
+    chunks: Option<ParallelChunks>,
     mode: PipelineType,
 }
 
@@ -46,7 +49,7 @@ impl SimplifInfoContainer {
             detected_mean_coverage: None,
             detected_coverage_bound: None,
             main_iteration: false,
-            chunk_cnt: None,
+            chunks: None,
             mode,
         }
     }
@@ -76,7 +79,11 @@ impl SimplifInfoContainer {
     }
 
     pub fn chunk_cnt(&self) -> usize {
-        self.chunk_cnt.expect("simplification chunk count")
+        self.parallel_chunks().count()
+    }
+
+    pub fn parallel_chunks(&self) -> ParallelChunks {
+        self.chunks.expect("simplification chunk count")
     }
 
     pub fn mode(&self) -> PipelineType {
@@ -104,7 +111,11 @@ impl SimplifInfoContainer {
     }
 
     pub fn set_chunk_cnt(&mut self, chunk_cnt: usize) -> &mut Self {
-        self.chunk_cnt = Some(chunk_cnt);
+        self.set_parallel_chunks(chunk_cnt.into())
+    }
+
+    pub fn set_parallel_chunks(&mut self, chunks: ParallelChunks) -> &mut Self {
+        self.chunks = Some(chunks);
         self
     }
 }

@@ -1,0 +1,111 @@
+# Proposed Rust assembly API
+
+Expose a small `spades_core::assembly` module for applications that supply their own reads and consume assembly results directly. The examples below describe the proposed interface. The current library exposes internal stages and an assembly entry point that takes a preconfigured `AssemblyContext`.
+
+## Entry points
+
+```rust,ignore
+pub fn assemble(
+    options: &AssemblyOptions,
+    reads: ReadDataset<'_>,
+) -> Result<Assembly, AssemblyError>;
+
+pub fn assemble_into(
+    options: &AssemblyOptions,
+    reads: ReadDataset<'_>,
+    sink: impl FnMut(AssemblyRecordRef<'_>) -> std::io::Result<()>,
+) -> Result<AssemblySummary, AssemblyError>;
+
+pub trait ReadSource: Send {
+    fn fill_batch(&mut self, batch: &mut ReadBatch) -> std::io::Result<()>;
+}
+```
+
+| Type | Contract |
+| --- | --- |
+| `ReadDataset<'a>` | An ordered collection of input libraries. A library declares its kind and, for paired reads, its orientation. Library constructors accept existing FASTQ paths or a custom `ReadSource + 'a`. The source can borrow caller-owned data for the duration of a run. |
+| `ReadBatch` | A reusable buffer, empty on entry to `fill_batch`. An empty successful fill ends the stream. `push_single` and `push_pair` accept ASCII bases and optional numeric Phred qualities as borrowed slices. `push_pair` takes both mates together. A recommended batch size is exposed through `target_records()`. The library reports invalid bases, quality lengths, or record kinds with the library and record index. Standard ambiguous bases follow the same rules as file input. |
+| `AssemblyOptions` | Typed options for mode, k-mer schedule, thread limit, memory budget, scratch policy, and requested products. Begin with the existing short-read isolate and metagenomic assembly paths, including multi-k runs. Support both automatic and explicit k schedules. Read correction that uses qualities becomes a separate option once it has the same typed input contract. |
+| `Assembly` | An owned result with `contigs()` and `scaffolds()` accessors and a summary. Records carry the SPAdes name, sequence bytes, and available coverage. Outputs keep the order and names of the equivalent CLI products. An optional `write_fasta` method takes an `io::Write` for applications that choose FASTA. |
+| `AssemblyRecordRef<'a>` | A record borrowed for one sink call, with product kind, name, sequence bytes, and available coverage. The sink runs serially in output order after assembly reaches the output phase. An error aborts delivery and returns `AssemblyError::Output`. Records already delivered remain owned by the recipient. |
+
+The entry points return typed errors for invalid options, input failures, unsupported combinations, resource limits, and output failures. Carry the underlying I/O error and the relevant library, record, or stage where available. Route optional stage diagnostics through a caller-provided observer. Each run owns its settings and respects its thread limit.
+
+## Examples
+
+### Paired FASTQ files in, contigs in memory
+
+```rust,ignore
+use spades_core::assembly::{
+    Assembly, AssemblyError, AssemblyOptions, Library, Orientation, ReadDataset, assemble,
+};
+
+fn assemble_files() -> Result<Assembly, AssemblyError> {
+    let reads = ReadDataset::new().with_library(Library::paired_fastq(
+        Orientation::Fr,
+        "reads_1.fastq.gz",
+        "reads_2.fastq.gz",
+    ));
+    let options = AssemblyOptions::isolate().with_threads(8);
+    let assembly = assemble(&options, reads)?;
+
+    for contig in assembly.contigs() {
+        println!("{}\t{} bases", contig.name(), contig.sequence().len());
+    }
+    Ok(assembly)
+}
+```
+
+### Read pairs from a database cursor, results sent to an application sink
+
+In this example, the caller's cursor yields a pair of raw base slices as owned byte buffers. A columnar reader can fill the same batch directly from borrowed column data.
+
+```rust,ignore
+use std::io;
+use spades_core::assembly::{
+    AssemblyError, AssemblyOptions, AssemblyRecordRef, AssemblySummary, Library,
+    Orientation, ReadBatch, ReadDataset, ReadSource, assemble_into,
+};
+
+struct CursorPairs<I>(I);
+
+impl<I> ReadSource for CursorPairs<I>
+where
+    I: Iterator<Item = io::Result<(Vec<u8>, Vec<u8>)>> + Send,
+{
+    fn fill_batch(&mut self, batch: &mut ReadBatch) -> io::Result<()> {
+        for row in self.0.by_ref().take(batch.target_records()) {
+            let (left, right) = row?;
+            batch.push_pair(&left, None, &right, None)?;
+        }
+        Ok(())
+    }
+}
+
+fn assemble_cursor(
+    rows: impl Iterator<Item = io::Result<(Vec<u8>, Vec<u8>)>> + Send,
+    save_record: impl FnMut(AssemblyRecordRef<'_>) -> io::Result<()>,
+) -> Result<AssemblySummary, AssemblyError> {
+    let reads = ReadDataset::new().with_library(Library::paired_end(
+        Orientation::Fr,
+        CursorPairs(rows),
+    ));
+    let options = AssemblyOptions::isolate().with_threads(8);
+    assemble_into(&options, reads, save_record)
+}
+```
+
+## Scratch and output storage
+
+`assemble` and `assemble_into` require no output directory. Final records are returned or delivered directly. A multi-k run keeps the simplified contigs in memory for handoff to the next iteration. A caller that wants files can use the existing file-output adapter or serialize records from the sink. A later API can expose the final graph as an opt-in typed view over its existing storage, with GFA export to any `io::Write`.
+
+The initial scratch policy uses an automatically cleaned temporary directory, with a way to choose its parent volume. Graph construction still uses packed replayable reads and disk-backed k-mer counting. A one-shot cursor is consumed once and staged into that replayable representation, because multiple stages and k values need to revisit the same reads. Scratch files can contain read or graph data. A strict `Scratch::MemoryOnly` policy can be added when all required backends support it. Until then, applications that prohibit all disk writes need a separate in-memory implementation of those scratch paths.
+
+## Keeping native performance
+
+1. Keep file input on the existing parser, normalization, packing, and chunked reader path. For custom sources, validate and pack reusable batches into the existing read representation. Bound the number and size of batches in flight. Reopen chunks independently for parallel mapping. Avoid FASTQ re-encoding, extra full-read copies, per-read dynamic dispatch, and a synchronized iterator in assembly workers.
+2. Plan each k iteration through the existing stage construction. Keep worker counts, scheduling, and graph ordering. Reuse typed k-mer schedules and mode settings alongside the CLI. Replace file-mediated iteration handoff at the producer and consumer, using the existing contig selection and order.
+3. Use the existing sequence construction, sorting, and naming in `ContigWriter`. Give the sink borrowed output and let the owned result take the existing sequence buffers. Skip rendering unrequested products before sequence materialization. The sink avoids keeping a second assembly-sized collection. The current global sorting and naming still require an output working set.
+4. Compare the library FASTQ path with the Rust CLI and pinned C++ on identical assembly work, including ingest and rendering, at **1 and 8 threads**. The target is to match or beat upstream wall time at both thread counts and preserve the Rust CLI's throughput for equivalent work. Compare the custom batched source with the file-backed path using the same read records. Check exact requested artifacts, wall and CPU time, and peak RSS. An unexpectedly large decrease also warrants checking for skipped work. Treat caller-side input fetching and sink writes as separate measurements. Compare the owned and sink variants with equivalent output ownership expectations.
+
+The first implementation slice is `assemble_into` for local short-read assembly with the existing scratch backend, paired FASTQ and custom batches, and final contigs and scaffolds. Implement `assemble` over the same internal output path so it can move sequence buffers directly into the result. Convert these examples into compiled Cargo examples once the API exists.

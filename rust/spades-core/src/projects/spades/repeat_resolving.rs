@@ -149,6 +149,7 @@ impl<L: PathExtendLaunch> RepeatResolution<L> {
         );
         // The native fallback scope includes leading and trailing spaces.
         params.debug_extenders = launch.log_properties.need_log(Level::Debug, " General ");
+        params.stage_diagnostics = launch.stage_diagnostics;
         self.launcher.launch(&launch.dataset, &params, pack)
     }
 

@@ -7,7 +7,7 @@ use std::io;
 use crate::common::{
     assembly_graph::core::graph_iterators::SmartEdgeSet,
     assembly_graph::graph_support::parallel_processing::{
-        CompositeAlgorithm, PersistentAlgorithmBase,
+        CompositeAlgorithm, ParallelChunks, PersistentAlgorithmBase,
     },
     assembly_graph::stats::picture_dump::InfoPrinterPos,
     configs::{
@@ -57,7 +57,10 @@ pub fn create_info_container(context: &impl ConstructionContext) -> SimplifInfoC
     let mut info = SimplifInfoContainer::new(launch.mode);
     info.set_read_length(launch.dataset.read_length)
         .set_main_iteration(launch.main_iteration)
-        .set_chunk_cnt(5 * launch.max_threads)
+        .set_parallel_chunks(ParallelChunks::new(
+            5 * launch.max_threads,
+            launch.max_threads,
+        ))
         .set_detected_coverage_bound(genomic_info.ec_bound());
     if !launch.mode.uneven_depth() {
         info.set_detected_mean_coverage(genomic_info.estimated_mean());
@@ -227,7 +230,7 @@ impl RawSimplification {
             Some(Box::new(low_complexity_short_edge_remover_instance(
                 graph,
                 None,
-                info.chunk_cnt(),
+                info.parallel_chunks(),
             ))),
             "poly A/T short edge remover",
         );
@@ -235,7 +238,7 @@ impl RawSimplification {
             Some(Box::new(low_complexity_tip_clipper_instance(
                 graph,
                 None,
-                info.chunk_cnt(),
+                info.parallel_chunks(),
             ))),
             "poly A/T tip clipper",
         );
@@ -579,7 +582,11 @@ use super::simplification_pipeline::{
 };
 use crate::common::{
     assembly_graph::{
-        core::{basic_graph_stats::AvgCoverageCounter, graph::Graph, graph_core::EdgeId},
+        core::{
+            basic_graph_stats::{AvgCoverageCounter, CumulativeLengthCounter, nx},
+            graph::Graph,
+            graph_core::EdgeId,
+        },
         graph_support::{
             basic_edge_conditions::{CoverageUpperBound, EdgeCondition, LengthUpperBound},
             comparators::CoverageComparator,
@@ -861,7 +868,7 @@ impl SimplificationCleanup {
                 Some(Box::new(ParallelEdgeRemovingAlgorithm::new(
                     graph,
                     condition,
-                    info.chunk_cnt(),
+                    info.parallel_chunks(),
                     None,
                     false,
                     |_, _| (),
@@ -876,7 +883,7 @@ impl SimplificationCleanup {
                 Some(Box::new(low_complexity_tip_clipper_instance(
                     graph,
                     None,
-                    info.chunk_cnt(),
+                    info.parallel_chunks(),
                 ))),
                 "AT Tips",
             );
@@ -902,7 +909,7 @@ impl SimplificationCleanup {
             }
             let mut algorithm = MetaHiddenEcRemover::new(
                 graph,
-                info.chunk_cnt(),
+                info.parallel_chunks(),
                 flanking,
                 config.hidden_ec.uniqueness_length,
                 config.hidden_ec.relative_threshold,
@@ -930,7 +937,7 @@ impl SimplificationCleanup {
             ParallelEdgeRemovingAlgorithm::new(
                 graph,
                 CoverageUpperBound::new(trusted_bound),
-                info.chunk_cnt(),
+                info.parallel_chunks(),
                 None,
                 true,
                 CoverageComparator::priority,
@@ -961,6 +968,24 @@ impl<C: ConstructionContext> AssemblyStage<C> for SimplificationCleanup {
         }
         let coverage = AvgCoverageCounter::new(&context.graph_pack().graph, 0).count();
         context.launch_info_mut().dataset.average_coverage = coverage;
+        if context.launch_info().stage_diagnostics {
+            let pack = context.graph_pack();
+            let graph: &PositionGraph = &pack.graph;
+            let length = CumulativeLengthCounter::new(graph, 0).count(true);
+            eprintln!("After simplification:");
+            eprintln!("  Average coverage = {coverage}");
+            eprintln!("  Total length = {length}");
+            eprintln!("  Median edge length: {}", nx(graph, 50.0));
+            eprintln!("  Edges: {}", graph.e_size());
+            eprintln!("  Vertices: {}", graph.size());
+            if !context.launch_info().mode.uneven_depth()
+                && xmath::ls(coverage, pack.genomic_info.ec_bound())
+            {
+                eprintln!(
+                    "WARN: The determined erroneous connection coverage threshold may be determined improperly"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -15,7 +15,8 @@ use crate::common::assembly_graph::graph_support::edge_removal::{
 };
 use crate::common::assembly_graph::graph_support::graph_processing_algorithm::EdgeProcessingAlgorithm;
 use crate::common::assembly_graph::graph_support::parallel_processing::{
-    ParallelInterestingElementFinder, PersistentAlgorithmBase, PersistentProcessingAlgorithm,
+    ParallelChunks, ParallelInterestingElementFinder, PersistentAlgorithmBase,
+    PersistentProcessingAlgorithm,
 };
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 use crate::common::assembly_graph::paths::path_finders::UniquePathFinder;
@@ -392,7 +393,7 @@ fn flanking_order(
 
 pub struct MetaHiddenEcRemover<'a> {
     base: PersistentProcessingAlgorithm<VertexId>,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     flanking_coverage: FlankingCoverage,
     uniqueness_length: usize,
     relative_threshold: f64,
@@ -402,16 +403,16 @@ pub struct MetaHiddenEcRemover<'a> {
 impl<'a> MetaHiddenEcRemover<'a> {
     pub fn new(
         graph: &mut Graph,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         flanking_coverage: FlankingCoverage,
         uniqueness_length: usize,
         relative_threshold: f64,
         removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(graph, false, |_, _| (), false),
-            chunk_count,
+            chunks,
             flanking_coverage,
             uniqueness_length,
             relative_threshold,
@@ -467,7 +468,7 @@ impl PersistentAlgorithmBase for MetaHiddenEcRemover<'_> {
         let check_suspicious = |graph: &PositionGraph, vertex| {
             Self::check_suspicious(graph, vertex, uniqueness_length)
         };
-        let finder = ParallelInterestingElementFinder::new(check_suspicious, self.chunk_count);
+        let finder = ParallelInterestingElementFinder::new(check_suspicious, self.chunks);
         self.base.run(
             graph,
             &finder,
@@ -492,7 +493,7 @@ impl PersistentAlgorithmBase for MetaHiddenEcRemover<'_> {
 
 pub struct HiddenEcRemover<'a> {
     base: PersistentProcessingAlgorithm<VertexId>,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     flanking_coverage: FlankingCoverage,
     uniqueness_length: usize,
     unreliability_threshold: f64,
@@ -504,7 +505,7 @@ pub struct HiddenEcRemover<'a> {
 impl<'a> HiddenEcRemover<'a> {
     pub fn new(
         graph: &mut Graph,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         flanking_coverage: FlankingCoverage,
         uniqueness_length: usize,
         unreliability_coeff: f64,
@@ -512,10 +513,11 @@ impl<'a> HiddenEcRemover<'a> {
         relative_threshold: f64,
         removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
     ) -> Self {
-        assert!(chunk_count > 0 && xmath::gr(unreliability_coeff, 0.0));
+        let chunks = chunks.into();
+        assert!(xmath::gr(unreliability_coeff, 0.0));
         Self {
             base: PersistentProcessingAlgorithm::new(graph, false, |_, _| (), false),
-            chunk_count,
+            chunks,
             flanking_coverage,
             uniqueness_length,
             unreliability_threshold: unreliability_coeff * ec_threshold,
@@ -582,7 +584,7 @@ impl PersistentAlgorithmBase for HiddenEcRemover<'_> {
         let check_suspicious = |graph: &PositionGraph, vertex| {
             Self::check_suspicious(graph, vertex, uniqueness_length)
         };
-        let finder = ParallelInterestingElementFinder::new(check_suspicious, self.chunk_count);
+        let finder = ParallelInterestingElementFinder::new(check_suspicious, self.chunks);
         self.base.run(
             graph,
             &finder,

@@ -19,8 +19,8 @@ use crate::common::assembly_graph::graph_support::basic_edge_conditions::{
 use crate::common::assembly_graph::graph_support::comparators::CoverageComparator;
 use crate::common::assembly_graph::graph_support::edge_removal::EdgeRemovalHandler;
 use crate::common::assembly_graph::graph_support::parallel_processing::{
-    InterestingElementFinder, ParallelInterestingElementFinder, PersistentAlgorithmBase,
-    PersistentProcessingAlgorithm,
+    InterestingElementFinder, ParallelChunks, ParallelInterestingElementFinder,
+    PersistentAlgorithmBase, PersistentProcessingAlgorithm,
 };
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 use crate::common::assembly_graph::paths::path_processor::{PathCallback, PathProcessor};
@@ -297,30 +297,30 @@ pub fn necessary_bulge_condition_for(
     necessary_bulge_condition(analyzer.max_length(), analyzer.max_coverage())
 }
 
-pub fn bulge_candidate_finder(
+pub fn bulge_candidate_finder<Chunks: Into<ParallelChunks>>(
     analyzer: &AlternativesAnalyzer,
-    chunk_count: usize,
-) -> impl InterestingElementFinder<EdgeId> + use<> {
-    ParallelInterestingElementFinder::new(necessary_bulge_condition_for(analyzer), chunk_count)
+    chunks: Chunks,
+) -> impl InterestingElementFinder<EdgeId> + use<Chunks> {
+    ParallelInterestingElementFinder::new(necessary_bulge_condition_for(analyzer), chunks)
 }
 
 pub struct BulgeRemover<'a> {
     base: PersistentProcessingAlgorithm<EdgeId, u64>,
     alternatives_analyzer: AlternativesAnalyzer,
     gluer: BulgeGluer<'a>,
-    chunk_count: usize,
+    chunks: ParallelChunks,
 }
 
 impl<'a> BulgeRemover<'a> {
     pub fn new(
         graph: &mut Graph,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         alternatives_analyzer: AlternativesAnalyzer,
         opt_callback: Option<Box<BulgeCallbackF<'a>>>,
         removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
         track_changes: bool,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(
                 graph,
@@ -330,7 +330,7 @@ impl<'a> BulgeRemover<'a> {
             ),
             alternatives_analyzer,
             gluer: BulgeGluer::new(opt_callback, removal_handler),
-            chunk_count,
+            chunks,
         }
     }
 
@@ -360,7 +360,7 @@ impl PersistentAlgorithmBase for BulgeRemover<'_> {
         iter_run_progress: f64,
     ) -> usize {
         let analyzer = &self.alternatives_analyzer;
-        let finder = bulge_candidate_finder(analyzer, self.chunk_count);
+        let finder = bulge_candidate_finder(analyzer, self.chunks);
         let gluer = &mut self.gluer;
         self.base.run(
             graph,
@@ -386,7 +386,7 @@ pub struct ParallelBulgeRemover<'a> {
     buffer_cov_rel_diff: f64,
     alternatives_analyzer: AlternativesAnalyzer,
     gluer: BulgeGluer<'a>,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     tracking: bool,
     iterator: SmartEdgeSet,
 }
@@ -396,7 +396,7 @@ impl<'a> ParallelBulgeRemover<'a> {
 
     pub fn new(
         graph: &mut Graph,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         buffer_size: usize,
         buffer_cov_diff: f64,
         buffer_cov_rel_diff: f64,
@@ -405,7 +405,8 @@ impl<'a> ParallelBulgeRemover<'a> {
         removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
         track_changes: bool,
     ) -> Self {
-        assert!(buffer_size > 0 && chunk_count > 0);
+        let chunks = chunks.into();
+        assert!(buffer_size > 0);
         let iterator = SmartSetIterator::with_priority(
             graph,
             true,
@@ -420,7 +421,7 @@ impl<'a> ParallelBulgeRemover<'a> {
             buffer_cov_rel_diff,
             alternatives_analyzer,
             gluer: BulgeGluer::new(opt_callback, removal_handler),
-            chunk_count,
+            chunks,
             tracking: track_changes,
             iterator,
         }
@@ -511,10 +512,7 @@ impl<'a> ParallelBulgeRemover<'a> {
                 })
                 .collect()
         };
-        let workers = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(self.chunk_count)
-            .min(edge_buffer.len());
+        let workers = self.chunks.workers_for(edge_buffer.len());
         if workers <= 1 {
             return vec![analyze_chunk(0, edge_buffer)];
         }
@@ -603,7 +601,7 @@ impl PersistentAlgorithmBase for ParallelBulgeRemover<'_> {
 
         if primary_launch {
             self.iterator.clear();
-            let finder = bulge_candidate_finder(&self.alternatives_analyzer, self.chunk_count);
+            let finder = bulge_candidate_finder(&self.alternatives_analyzer, self.chunks);
             finder.run(graph, &mut |edge| self.iterator.push(graph, edge));
         } else {
             assert!(self.tracking);

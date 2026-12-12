@@ -88,18 +88,52 @@ impl<E: ProcessingElement, C: Fn(&PositionGraph, E) -> bool> InterestingElementF
     }
 }
 
+/// Keeps graph partitioning independent of the number of workers processing it.
+#[derive(Clone, Copy)]
+pub struct ParallelChunks {
+    count: usize,
+    thread_limit: usize,
+}
+
+impl ParallelChunks {
+    pub fn new(count: usize, thread_limit: usize) -> Self {
+        assert!(count > 0 && thread_limit > 0);
+        Self {
+            count,
+            thread_limit,
+        }
+    }
+
+    pub fn count(self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn workers_for(self, items: usize) -> usize {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(self.thread_limit)
+            .min(self.count)
+            .min(items)
+    }
+}
+
+impl From<usize> for ParallelChunks {
+    fn from(count: usize) -> Self {
+        Self::new(count, count)
+    }
+}
+
 pub struct ParallelInterestingElementFinder<E, C> {
     condition: C,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     element: PhantomData<E>,
 }
 
 impl<E, C> ParallelInterestingElementFinder<E, C> {
-    pub fn new(condition: C, chunk_count: usize) -> Self {
-        assert!(chunk_count > 0);
+    pub fn new(condition: C, chunks: impl Into<ParallelChunks>) -> Self {
         Self {
             condition,
-            chunk_count,
+            chunks: chunks.into(),
             element: PhantomData,
         }
     }
@@ -110,14 +144,23 @@ impl<E: ProcessingElement, C: Fn(&PositionGraph, E) -> bool + Sync>
 {
     pub fn find_interesting_from_chunk_iterators(
         graph: &PositionGraph,
-        mut ranges: Vec<impl Iterator<Item = E> + Send>,
+        ranges: Vec<impl Iterator<Item = E> + Send>,
         predicate: &C,
         handler: &mut dyn FnMut(E),
     ) {
+        let chunks = ParallelChunks::from(ranges.len());
+        Self::find_interesting_with_limit(graph, ranges, predicate, handler, chunks);
+    }
+
+    fn find_interesting_with_limit(
+        graph: &PositionGraph,
+        mut ranges: Vec<impl Iterator<Item = E> + Send>,
+        predicate: &C,
+        handler: &mut dyn FnMut(E),
+        chunks: ParallelChunks,
+    ) {
         assert!(!ranges.is_empty());
-        let workers = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(ranges.len());
+        let workers = chunks.workers_for(ranges.len());
         if workers == 1 {
             for element in ranges
                 .into_iter()
@@ -156,11 +199,12 @@ impl<E: ProcessingElement, C: Fn(&PositionGraph, E) -> bool + Sync> InterestingE
     for ParallelInterestingElementFinder<E, C>
 {
     fn run(&self, graph: &PositionGraph, handler: &mut dyn FnMut(E)) -> bool {
-        Self::find_interesting_from_chunk_iterators(
+        Self::find_interesting_with_limit(
             graph,
-            E::ranges(graph, self.chunk_count),
+            E::ranges(graph, self.chunks.count()),
             &self.condition,
             handler,
+            self.chunks,
         );
         false
     }
@@ -499,7 +543,7 @@ type KeepCondition<'a> = dyn FnMut(&PositionGraph, EdgeId) -> bool + 'a;
 pub struct ParallelEdgeRemovingAlgorithm<'a, C, P: Clone + Ord + Hash = ()> {
     base: PersistentProcessingAlgorithm<EdgeId, P>,
     remove_condition: C,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
     keep_condition: Option<Box<KeepCondition<'a>>>,
 }
@@ -510,14 +554,14 @@ impl<'a, C: EdgeCondition + Sync, P: Clone + Ord + Hash + Send + 'static>
     pub fn new(
         graph: &mut Graph,
         remove_condition: C,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
         canonical_only: bool,
         priority: impl Fn(&PositionGraph, EdgeId) -> P + Send + 'static,
         track_changes: bool,
         keep_condition: Option<Box<KeepCondition<'a>>>,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(
                 graph,
@@ -526,7 +570,7 @@ impl<'a, C: EdgeCondition + Sync, P: Clone + Ord + Hash + Send + 'static>
                 track_changes,
             ),
             remove_condition,
-            chunk_count,
+            chunks,
             removal_handler,
             keep_condition,
         }
@@ -545,7 +589,7 @@ impl<C: EdgeCondition + Sync, P: Clone + Ord + Hash + Send + 'static> Persistent
         let condition = &self.remove_condition;
         let finder = ParallelInterestingElementFinder::new(
             |graph: &PositionGraph, edge| condition.check(graph, edge),
-            self.chunk_count,
+            self.chunks,
         );
         let keep_condition = &mut self.keep_condition;
         let removal_handler = &mut self.removal_handler;
@@ -574,7 +618,7 @@ impl<C: EdgeCondition + Sync, P: Clone + Ord + Hash + Send + 'static> Persistent
 pub struct DisconnectionAlgorithm<'a, C, P: Clone + Ord + Hash = ()> {
     base: PersistentProcessingAlgorithm<EdgeId, P>,
     condition: C,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
 }
 
@@ -584,16 +628,16 @@ impl<'a, C: EdgeCondition + Sync, P: Clone + Ord + Hash + Send + 'static>
     pub fn new(
         graph: &mut Graph,
         condition: C,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
         priority: impl Fn(&PositionGraph, EdgeId) -> P + Send + 'static,
         track_changes: bool,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(graph, false, priority, track_changes),
             condition,
-            chunk_count,
+            chunks,
             removal_handler,
         }
     }
@@ -611,7 +655,7 @@ impl<C: EdgeCondition + Sync, P: Clone + Ord + Hash + Send + 'static> Persistent
         let condition = &self.condition;
         let finder = ParallelInterestingElementFinder::new(
             |graph: &PositionGraph, edge| condition.check(graph, edge),
-            self.chunk_count,
+            self.chunks,
         );
         let removal_handler = &mut self.removal_handler;
         self.base.run(

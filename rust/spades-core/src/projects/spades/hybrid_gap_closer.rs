@@ -14,6 +14,8 @@ use std::slice;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
+use crate::common::assembly_graph::graph_support::parallel_processing::ParallelChunks;
+
 use super::gap_closing::{GapDescription, GapJoiner};
 use crate::common::assembly_graph::core::action_handlers::{ActionHandler, GraphActionHandler};
 use crate::common::assembly_graph::core::debruijn_data::DeBruijnDataMaster;
@@ -806,7 +808,7 @@ where
         let gaps = self.construct_consensus(graph, thread_count)?;
         let tracker = EdgeFateTracker::new(graph);
         MultiGapJoiner::new(graph).join(gaps);
-        compress_all_vertices(graph, 100, true);
+        compress_all_vertices(graph, ParallelChunks::new(100, thread_count.max(1)), true);
         let replacements = tracker.old_to_new_mapping();
         tracker.unregister(graph);
         Ok(replacements)

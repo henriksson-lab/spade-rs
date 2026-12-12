@@ -15,7 +15,8 @@ use crate::common::assembly_graph::graph_support::edge_removal::{
     ComponentRemovalHandler, ComponentRemover,
 };
 use crate::common::assembly_graph::graph_support::parallel_processing::{
-    ParallelInterestingElementFinder, PersistentAlgorithmBase, PersistentProcessingAlgorithm,
+    ParallelChunks, ParallelInterestingElementFinder, PersistentAlgorithmBase,
+    PersistentProcessingAlgorithm,
 };
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 use crate::common::math::xmath;
@@ -114,7 +115,7 @@ pub type ComponentPictureWriter<'a> = dyn FnMut(&Component<'_>, &Path) + 'a;
 pub struct ComplexTipClipper<'a> {
     base: PersistentProcessingAlgorithm<VertexId>,
     finder: ComplexTipFinder,
-    chunk_count: usize,
+    chunks: ParallelChunks,
     pictures: Option<(PathBuf, Box<ComponentPictureWriter<'a>>)>,
     removal_handler: Option<Box<ComponentRemovalHandler<'a>>>,
 }
@@ -125,14 +126,14 @@ impl<'a> ComplexTipClipper<'a> {
         relative_coverage: f64,
         max_edge_length: usize,
         max_path_length: usize,
-        chunk_count: usize,
+        chunks: impl Into<ParallelChunks>,
         removal_handler: Option<Box<ComponentRemovalHandler<'a>>>,
     ) -> Self {
-        assert!(chunk_count > 0);
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(graph, false, |_, _| (), false),
             finder: ComplexTipFinder::new(relative_coverage, max_edge_length, max_path_length),
-            chunk_count,
+            chunks,
             pictures: None,
             removal_handler,
         }
@@ -187,7 +188,7 @@ impl PersistentAlgorithmBase for ComplexTipClipper<'_> {
         let finder = &self.finder;
         let candidates = ParallelInterestingElementFinder::new(
             |graph: &PositionGraph, vertex| !finder.find(graph, vertex).is_empty(),
-            self.chunk_count,
+            self.chunks,
         );
         let pictures = &mut self.pictures;
         let handler = &mut self.removal_handler;

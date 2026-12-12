@@ -311,6 +311,9 @@ impl ContigOutput {
                     gfa_writer.as_mut(),
                 )?;
             }
+            if launch.stage_diagnostics && launch.mode == PipelineType::Rna {
+                writer.print_stats(|message| eprintln!("{message}"));
+            }
         } else if let Some(name) = final_contigs {
             let _scope = scope("ContigOutput::FinalContigs", "");
             output_edge_sequences(graph, &output_dir.join(name))?;

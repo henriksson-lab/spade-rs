@@ -9,18 +9,18 @@ use crate::common::{
         graph_support::{
             basic_edge_conditions::{EdgeCondition, LengthUpperBound},
             edge_removal::EdgeRemovalHandler,
-            parallel_processing::ParallelEdgeRemovingAlgorithm,
+            parallel_processing::{ParallelChunks, ParallelEdgeRemovingAlgorithm},
         },
         index::edge_position_index::PositionGraph,
     },
     modules::simplification::tip_clipper::AtCondition,
 };
 
-pub fn low_complexity_tip_clipper_instance<'a>(
+pub fn low_complexity_tip_clipper_instance<'a, Chunks: Into<ParallelChunks>>(
     graph: &mut Graph,
     removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
-    chunk_cnt: usize,
-) -> ParallelEdgeRemovingAlgorithm<'a, impl EdgeCondition + Sync + use<>> {
+    chunks: Chunks,
+) -> ParallelEdgeRemovingAlgorithm<'a, impl EdgeCondition + Sync + use<Chunks>> {
     let length = LengthUpperBound::new(200);
     let condition = AtCondition::new(0.8, true);
     ParallelEdgeRemovingAlgorithm::new(
@@ -28,7 +28,7 @@ pub fn low_complexity_tip_clipper_instance<'a>(
         move |graph: &PositionGraph, edge: EdgeId| {
             length.check(graph, edge) && condition.check(graph, edge)
         },
-        chunk_cnt,
+        chunks,
         removal_handler,
         true,
         |_, _| (),
@@ -37,11 +37,11 @@ pub fn low_complexity_tip_clipper_instance<'a>(
     )
 }
 
-pub fn low_complexity_short_edge_remover_instance<'a>(
+pub fn low_complexity_short_edge_remover_instance<'a, Chunks: Into<ParallelChunks>>(
     graph: &mut Graph,
     removal_handler: Option<Box<EdgeRemovalHandler<'a>>>,
-    chunk_cnt: usize,
-) -> ParallelEdgeRemovingAlgorithm<'a, impl EdgeCondition + Sync + use<>> {
+    chunks: Chunks,
+) -> ParallelEdgeRemovingAlgorithm<'a, impl EdgeCondition + Sync + use<Chunks>> {
     let length = LengthUpperBound::new(1);
     let condition = AtCondition::new(0.8, false);
     ParallelEdgeRemovingAlgorithm::new(
@@ -49,7 +49,7 @@ pub fn low_complexity_short_edge_remover_instance<'a>(
         move |graph: &PositionGraph, edge: EdgeId| {
             length.check(graph, edge) && condition.check(graph, edge)
         },
-        chunk_cnt,
+        chunks,
         removal_handler,
         true,
         |_, _| (),

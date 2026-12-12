@@ -482,6 +482,7 @@ pub struct ExecutionOptions {
     pub memory_gib: Option<usize>,
     pub checkpoints: Option<Checkpoints>,
     pub developer_mode: Option<bool>,
+    pub stage_diagnostics: Option<bool>,
     pub time_tracer: Option<bool>,
     pub read_buffer_size: Option<usize>,
     pub only_generate_config: Option<bool>,

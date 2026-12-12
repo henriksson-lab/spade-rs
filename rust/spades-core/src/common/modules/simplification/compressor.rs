@@ -8,7 +8,8 @@ use crate::common::assembly_graph::graph_support::basic_vertex_conditions::{
     CompressCondition, VertexCondition,
 };
 use crate::common::assembly_graph::graph_support::parallel_processing::{
-    ParallelInterestingElementFinder, PersistentAlgorithmBase, PersistentProcessingAlgorithm,
+    ParallelChunks, ParallelInterestingElementFinder, PersistentAlgorithmBase,
+    PersistentProcessingAlgorithm,
 };
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 
@@ -77,16 +78,16 @@ impl Compressor {
 pub struct CompressingProcessor {
     base: PersistentProcessingAlgorithm<VertexId>,
     compressor: Compressor,
-    chunk_count: usize,
+    chunks: ParallelChunks,
 }
 
 impl CompressingProcessor {
-    pub fn new(graph: &mut Graph, chunk_count: usize, safe_merging: bool) -> Self {
-        assert!(chunk_count > 0);
+    pub fn new(graph: &mut Graph, chunks: impl Into<ParallelChunks>, safe_merging: bool) -> Self {
+        let chunks = chunks.into();
         Self {
             base: PersistentProcessingAlgorithm::new(graph, true, |_, _| (), true),
             compressor: Compressor::new(safe_merging),
-            chunk_count,
+            chunks,
         }
     }
 }
@@ -100,7 +101,7 @@ impl PersistentAlgorithmBase for CompressingProcessor {
     ) -> usize {
         let finder = ParallelInterestingElementFinder::new(
             |graph: &PositionGraph, vertex| CompressCondition.check(graph, vertex),
-            self.chunk_count,
+            self.chunks,
         );
         self.base.run(
             graph,
@@ -112,8 +113,12 @@ impl PersistentAlgorithmBase for CompressingProcessor {
     }
 }
 
-pub fn compress_all_vertices(graph: &mut Graph, chunk_count: usize, safe_merging: bool) -> usize {
-    let mut compressor = CompressingProcessor::new(graph, chunk_count, safe_merging);
+pub fn compress_all_vertices(
+    graph: &mut Graph,
+    chunks: impl Into<ParallelChunks>,
+    safe_merging: bool,
+) -> usize {
+    let mut compressor = CompressingProcessor::new(graph, chunks, safe_merging);
     let compressed = compressor.run(graph, false, 1.0);
     compressor.base.unregister(graph);
     compressed
