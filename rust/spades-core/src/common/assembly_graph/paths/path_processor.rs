@@ -3,12 +3,13 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, hash_map::Entry};
 use std::ops::ControlFlow;
 
 use crate::common::adt::bag::Bag;
 use crate::common::adt::small_pod_vector::SmallPodVector;
+use crate::common::utils::sort::libstdcxx_sort_by;
 
 use super::super::core::coverage::CoverageIndex;
 use super::super::core::debruijn_data::DeBruijnDataMaster;
@@ -235,16 +236,15 @@ impl<'a, 'g, F: FnMut(&[EdgeId]) -> ControlFlow<TraversalStop>> Traversal<'a, 'g
                 incoming.push_back(edge);
             }
         }
-        // Keep adjacency order for ties because the traversal can hit its call limit.
-        incoming.sort_by(|&first, &second| {
+        // The pinned sort's tie order matters when traversal hits its call limit.
+        libstdcxx_sort_by(&mut incoming, |&first, &second| {
             let first_dist = distances[&graph.edge_start(first)];
             let second_dist = distances[&graph.edge_start(second)];
-            first_dist.cmp(&second_dist).then_with(|| {
-                CoverageIndex
-                    .coverage(graph, second)
-                    .partial_cmp(&CoverageIndex.coverage(graph, first))
-                    .unwrap_or(Ordering::Equal)
-            })
+            if first_dist != second_dist {
+                first_dist < second_dist
+            } else {
+                CoverageIndex.coverage(graph, first) > CoverageIndex.coverage(graph, second)
+            }
         });
 
         for &edge in &incoming {

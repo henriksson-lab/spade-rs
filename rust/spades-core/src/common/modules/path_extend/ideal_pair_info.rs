@@ -17,7 +17,7 @@ pub struct IdealPairInfoCounter<'g> {
     insert_size_distribution: Vec<(i32, f64)>,
     not_total_weights_right: Vec<f64>,
     not_total_weights_left: Vec<f64>,
-    paired_info: RwLock<HashMap<(usize, usize, i32, bool), f64>>,
+    paired_info: RwLock<HashMap<(usize, usize, i32), f64>>,
 }
 
 impl<'g> IdealPairInfoCounter<'g> {
@@ -58,7 +58,8 @@ impl<'g> IdealPairInfoCounter<'g> {
     ) -> f64 {
         let len1 = self.graph.edge_length(first);
         let len2 = self.graph.edge_length(second);
-        let key = (len1, len2, distance, additive);
+        // Upstream shares the first cached result between both additive modes.
+        let key = (len1, len2, distance);
         if let Some(&cached) = self
             .paired_info
             .read()

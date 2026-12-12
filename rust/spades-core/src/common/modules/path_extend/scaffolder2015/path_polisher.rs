@@ -3,7 +3,6 @@
 // All Rights Reserved. See upstream LICENSE for details.
 
 use std::cell::RefCell;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::assembly_graph::{
@@ -17,6 +16,7 @@ use crate::common::assembly_graph::{
         path_processor::{PathStorageCallback, process_paths},
     },
 };
+use crate::common::utils::sort::libstdcxx_sort_by;
 
 use super::super::{
     paired_library::PairedLibrary, scaff_supplementary::ScaffoldingUniqueEdgeStorage,
@@ -323,7 +323,9 @@ impl<'g> DijkstraGapCloser<'g> {
             .into_iter()
             .filter_map(|(edge, count)| (count == paths.len()).then_some(edge))
             .collect();
-        bridges.sort_by_key(|&edge| Reverse(graph.edge_length(edge)));
+        libstdcxx_sort_by(&mut bridges, |&first, &second| {
+            graph.edge_length(first) > graph.edge_length(second)
+        });
         let Some(&bridge) = bridges.first() else {
             return orig_gap.clone();
         };
