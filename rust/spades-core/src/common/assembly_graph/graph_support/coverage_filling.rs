@@ -4,6 +4,7 @@
 
 use std::thread;
 
+use crate::common::kmer_index::ph_map::coverage_hash_map_builder::CoverageMap;
 use crate::common::sequence::rtseq::RtSeq;
 
 use super::super::core::coverage::CoverageIndex;
@@ -46,23 +47,25 @@ impl EdgeChunk {
         }
     }
 
-    fn next_batch(
+    fn next_batch<T>(
         &mut self,
         graph: &Core,
-        mut calculate: impl FnMut(EdgeId) -> EdgeCoverage,
-    ) -> Vec<EdgeCoverage> {
+        mut calculate: impl FnMut(EdgeId) -> Option<T>,
+    ) -> Vec<T> {
         let Some(start) = self.next_vertex else {
             return Vec::new();
         };
         let mut updates = Vec::new();
+        let mut scanned = 0;
         for vertex in graph
             .vertices_from(start)
             .take_while(|vertex| Some(*vertex) != self.end_vertex)
         {
             let skip = if vertex == start { self.skip_edges } else { 0 };
             for (offset, edge) in graph.outgoing_edges(vertex).enumerate().skip(skip) {
-                updates.push(calculate(edge));
-                if updates.len() == EDGE_BATCH_SIZE {
+                updates.extend(calculate(edge));
+                scanned += 1;
+                if scanned == EDGE_BATCH_SIZE {
                     self.next_vertex = Some(vertex);
                     self.skip_edges = offset + 1;
                     return updates;
@@ -160,6 +163,26 @@ impl<'a, P: KmerCoverageLookup + ?Sized> GraphCoverageFiller<'a, P> {
     }
 
     pub fn fill(&mut self, nthreads: usize) -> usize {
+        self.fill_batched(
+            nthreads,
+            |graph, phm, k, avg_range, edge| {
+                Some(Self::calculate_edge_coverage(
+                    graph, phm, k, avg_range, edge,
+                ))
+            },
+            |filler, coverage| {
+                filler.apply_coverage(coverage);
+                1
+            },
+        )
+    }
+
+    fn fill_batched<T: Send>(
+        &mut self,
+        nthreads: usize,
+        calculate: impl Fn(&Core, &P, usize, usize, EdgeId) -> Option<T> + Sync,
+        mut apply: impl FnMut(&mut Self, T) -> usize,
+    ) -> usize {
         assert!(nthreads > 0);
         let count = nthreads
             .checked_mul(10)
@@ -177,19 +200,17 @@ impl<'a, P: KmerCoverageLookup + ?Sized> GraphCoverageFiller<'a, P> {
                 let phm = self.phm;
                 let k = self.k;
                 let avg_range = self.avg_range;
-                let calculate = |range: &mut EdgeChunk| {
-                    range.next_batch(graph, |edge| {
-                        Self::calculate_edge_coverage(graph, phm, k, avg_range, edge)
-                    })
+                let calculate_batch = |range: &mut EdgeChunk| {
+                    range.next_batch(graph, |edge| calculate(graph, phm, k, avg_range, edge))
                 };
                 let batches: Vec<_> = if group.len() == 1 {
-                    vec![calculate(&mut group[0])]
+                    vec![calculate_batch(&mut group[0])]
                 } else {
                     thread::scope(|scope| {
                         let handles: Vec<_> = group
                             .iter_mut()
                             .filter(|range| range.next_vertex.is_some())
-                            .map(|range| scope.spawn(move || calculate(range)))
+                            .map(|range| scope.spawn(move || calculate_batch(range)))
                             .collect();
                         handles
                             .into_iter()
@@ -198,14 +219,77 @@ impl<'a, P: KmerCoverageLookup + ?Sized> GraphCoverageFiller<'a, P> {
                     })
                 };
                 for batch in batches {
-                    processed += batch.len();
                     for coverage in batch {
-                        self.apply_coverage(coverage);
+                        processed += apply(self, coverage);
                     }
                 }
             }
         }
         processed
+    }
+}
+
+impl GraphCoverageFiller<'_, CoverageMap> {
+    fn calculate_conjugate_coverage(
+        graph: &Core,
+        phm: &CoverageMap,
+        k: usize,
+        avg_range: usize,
+        edge: EdgeId,
+    ) -> Option<(EdgeCoverage, Option<EdgeCoverage>)> {
+        let conjugate = graph.conjugate_edge(edge);
+        if edge > conjugate {
+            return None;
+        }
+        if edge == conjugate {
+            return Some((
+                Self::calculate_edge_coverage(graph, phm, k, avg_range, edge),
+                None,
+            ));
+        }
+
+        let data = graph.edge_data(edge);
+        let reverse_data = graph.edge_data(conjugate);
+        let sequence = data.nucls();
+        let end_window = sequence.size().saturating_sub(avg_range);
+        let mut sum = 0_u32;
+        let mut start = 0_u32;
+        let mut end = 0_u32;
+        let mut kmer: RtSeq = sequence.start_runtime(k);
+        kmer.shift_right_this(b'A');
+        for j in k - 1..sequence.size() {
+            kmer.shift_left_this(sequence.get(j));
+            let count = phm.get_coverage(&kmer);
+            if count > i32::MAX as u32 {
+                // Keep the original accumulation order for signed coverage increments.
+                return Some((
+                    Self::calculate_edge_coverage(graph, phm, k, avg_range, edge),
+                    Some(Self::calculate_edge_coverage(
+                        graph, phm, k, avg_range, conjugate,
+                    )),
+                ));
+            }
+            sum = sum.wrapping_add(count);
+            if j - (k - 1) < avg_range {
+                start = start.wrapping_add(count);
+            }
+            if j >= end_window {
+                end = end.wrapping_add(count);
+            }
+        }
+
+        Some((
+            EdgeCoverage {
+                edge,
+                raw: data.raw_coverage().wrapping_add(sum),
+                flanking: data.flanking_coverage().wrapping_add(start),
+            },
+            Some(EdgeCoverage {
+                edge: conjugate,
+                raw: reverse_data.raw_coverage().wrapping_add(sum),
+                flanking: reverse_data.flanking_coverage().wrapping_add(end),
+            }),
+        ))
     }
 }
 
@@ -218,4 +302,28 @@ pub fn fill_coverage_and_flanking_from_phm<P: KmerCoverageLookup + ?Sized>(
     let k = graph.k() as usize + 1;
     let coverage_index = graph.coverage_index();
     GraphCoverageFiller::new(graph, k, phm, flanking_coverage, coverage_index).fill(nthreads)
+}
+
+pub(crate) fn fill_conjugate_coverage_and_flanking_from_phm(
+    phm: &CoverageMap,
+    graph: &mut Graph,
+    flanking_coverage: &FlankingCoverage,
+    nthreads: usize,
+) -> usize {
+    let k = graph.k() as usize + 1;
+    let coverage_index = graph.coverage_index();
+    let mut filler = GraphCoverageFiller::new(graph, k, phm, flanking_coverage, coverage_index);
+    filler.fill_batched(
+        nthreads,
+        GraphCoverageFiller::calculate_conjugate_coverage,
+        |filler, (forward, reverse)| {
+            filler.apply_coverage(forward);
+            if let Some(reverse) = reverse {
+                filler.apply_coverage(reverse);
+                2
+            } else {
+                1
+            }
+        },
+    )
 }

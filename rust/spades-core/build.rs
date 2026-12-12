@@ -24,18 +24,35 @@ fn main() {
         include.join("xxh/xxhash.h").display()
     );
 
+    let out_dir = env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR");
+    let out_dir = Path::new(&out_dir);
+    stage_boophf_header(&include, out_dir);
+
     let mut native = cc::Build::new();
     native.cpp(true).std("c++17");
-    if native.get_compiler().is_like_msvc() {
-        native.include(&include);
+    let compiler = native.get_compiler();
+    if compiler.is_like_msvc() {
+        native.include(out_dir).include(&include);
     } else {
-        native.flag("-isystem").flag(include.as_os_str());
+        native
+            .flag("-isystem")
+            .flag(out_dir.as_os_str())
+            .flag("-isystem")
+            .flag(include.as_os_str());
+    }
+    let openmp_runtime = gcc_openmp_runtime(&compiler);
+    if openmp_runtime.is_some() {
+        native.flag("-fopenmp");
     }
     native
         .file(source)
         .file(boophf)
         .flag_if_supported("-Wno-unknown-pragmas")
         .compile("spades_native_algorithms");
+    if let Some(directory) = openmp_runtime {
+        println!("cargo:rustc-link-search=native={}", directory.display());
+        println!("cargo:rustc-link-lib=gomp");
+    }
 
     build_gqf(upstream, &include);
     build_nlopt(upstream, &include);
@@ -47,6 +64,159 @@ fn main() {
         build_mpi();
     }
     println!("cargo:rustc-link-lib=m");
+}
+
+fn gcc_openmp_runtime(compiler: &cc::Tool) -> Option<std::path::PathBuf> {
+    if !compiler.is_like_gnu()
+        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu")
+    {
+        return None;
+    }
+    let output = compiler
+        .to_command()
+        .arg("-print-file-name=libgomp.so")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let filename = String::from_utf8_lossy(&output.stdout);
+    let library = Path::new(filename.trim());
+    (library.is_absolute() && library.is_file()).then(|| {
+        library
+            .parent()
+            .expect("GCC OpenMP runtime directory")
+            .to_owned()
+    })
+}
+
+fn stage_boophf_header(include: &Path, out_dir: &Path) {
+    let relative_path = Path::new("boomphf/BooPHF.h");
+    let source = fs::read_to_string(include.join(relative_path))
+        .expect("read pinned BooPHF header")
+        .replace("\r\n", "\n");
+
+    // Keep the lookup rank calculation shared with the pinned portable method.
+    let rank_start = "    uint64_t rank(uint64_t pos) const {";
+    let rank = source
+        .split_once(rank_start)
+        .and_then(|(_, tail)| tail.split_once("    void save("))
+        .map(|(body, _)| format!("{rank_start}{body}"))
+        .expect("find pinned BooPHF rank method");
+    assert_eq!(rank.matches("popcount_64(").count(), 2);
+    let rank_popcnt = rank
+        .replace(
+            rank_start,
+            "    __attribute__((target(\"popcnt\"), always_inline))\n    inline uint64_t rank_popcnt(uint64_t pos) const {",
+        )
+        .replace("popcount_64(", "__builtin_popcountll(");
+
+    let lookup_start =
+        "    template<class elem_t>\n    uint64_t lookup(const elem_t &elem) const {";
+    let lookup = source
+        .split_once(lookup_start)
+        .and_then(|(_, tail)| tail.split_once("    uint64_t size() const {"))
+        .map(|(body, _)| format!("{lookup_start}{body}"))
+        .expect("find pinned BooPHF lookup method");
+    assert_eq!(lookup.matches(".bitset.rank(").count(), 1);
+    let lookup_popcnt = lookup
+        .replace(
+            lookup_start,
+            "    template<class elem_t>\n    __attribute__((target(\"popcnt\"), noinline))\n    uint64_t lookup_popcnt(const elem_t &elem) const {",
+        )
+        .replace(".bitset.rank(", ".bitset.rank_popcnt(");
+
+    // Keep fast-mode capture and final-map insertion in input order so the
+    // final hash slots and serialized index match a single-threaded build.
+    let scan_start =
+        "        if (_fastmode && level > _fastModeLevel) {\n#           pragma omp parallel for";
+    let (prefix, scan) = source
+        .split_once(scan_start)
+        .expect("find pinned parallel BooPHF scan");
+    let (_, suffix) = scan
+        .split_once("        if (_fastmode && level == _fastModeLevel)")
+        .expect("find pinned BooPHF scan end");
+    let scan = r#"        struct Capture {
+            std::pair<size_t, size_t> position;
+            internal_hash_t hash;
+        };
+        bool parallel = nthreads > 1 && level != _nb_levels - 1;
+        std::vector<Capture> captured;
+        if (parallel && _fastmode && level == _fastModeLevel) {
+            try {
+                captured.resize(setLevelFastmode.size());
+            } catch (const std::bad_alloc &) {
+                parallel = false;
+            }
+        }
+        auto for_each = [&](size_t size, const auto &visit) {
+            if (parallel) {
+#               pragma omp parallel for num_threads(nthreads)
+                for (size_t i = 0; i < size; ++i)
+                    visit(i);
+            } else {
+                for (size_t i = 0; i < size; ++i)
+                    visit(i);
+            }
+        };
+        if (parallel && _fastmode && level == _fastModeLevel) {
+            for_each(ranges.size(), [&](size_t i) {
+                size_t offset = 0;
+                for (const auto &entry : ranges[i]) {
+                    const auto position = std::make_pair(i, offset++);
+                    const auto hash = _hasher.hashpair128(entry);
+                    unsigned found_level;
+                    const auto level_hash = getLevel(hash, &found_level, level);
+                    if (found_level != level)
+                        continue;
+                    const auto slot = __sync_fetch_and_add(&_idxLevelsetLevelFastmode, 1);
+                    if (slot < captured.size())
+                        captured[slot] = {position, hash};
+                    insertIntoLevel(level_hash, level, collisions);
+                }
+            });
+            if (_idxLevelsetLevelFastmode > captured.size()) {
+                _fastmode = false;
+                return;
+            }
+            captured.resize(_idxLevelsetLevelFastmode);
+            std::sort(captured.begin(), captured.end(), [](const Capture &lhs, const Capture &rhs) {
+                return lhs.position < rhs.position;
+            });
+            setLevelFastmode.resize(captured.size());
+            for (size_t i = 0; i < captured.size(); ++i)
+                setLevelFastmode[i] = captured[i].hash;
+            return;
+        }
+        if (_fastmode && level > _fastModeLevel) {
+            for_each(setLevelFastmode.size(), [&](size_t i) {
+                processHash(_hasher.hashpair128(setLevelFastmode[i]), level, collisions);
+            });
+        } else {
+            for_each(ranges.size(), [&](size_t i) {
+                for (const auto &entry : ranges[i])
+                    processHash(_hasher.hashpair128(entry), level, collisions);
+            });
+        }
+
+        if (_fastmode && level == _fastModeLevel)"#;
+    let source = format!("{prefix}{scan}{suffix}")
+        .replacen(
+            &rank,
+            &format!("{rank}#ifdef SPADES_BOOPHF_POPCNT\n{rank_popcnt}#endif\n\n"),
+            1,
+        )
+        .replacen(
+            &lookup,
+            &format!("{lookup}#ifdef SPADES_BOOPHF_POPCNT\n{lookup_popcnt}#endif\n\n"),
+            1,
+        );
+    let destination = out_dir.join(relative_path);
+    fs::create_dir_all(destination.parent().expect("BooPHF header directory"))
+        .expect("create and stage BooPHF header directory");
+    let target_guard = "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)\n#define SPADES_BOOPHF_POPCNT\n#endif\n";
+    fs::write(destination, format!("{target_guard}{source}")).expect("stage BooPHF header");
 }
 
 fn build_kmer_bounds() {

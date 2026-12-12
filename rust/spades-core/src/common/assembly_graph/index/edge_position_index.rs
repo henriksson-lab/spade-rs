@@ -3,12 +3,16 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Mutex;
+use std::thread;
 
 use crate::common::assembly_graph::core::debruijn_data::DeBruijnDataMaster;
 use crate::common::assembly_graph::core::graph_core::{EdgeId, GraphCore};
+use crate::common::assembly_graph::core::kmer_iterator::KmerIterator;
 use crate::common::io::binary::{NativeValue, Serializer};
 use crate::common::kmer_index::kmer_mph::boophf::Boophf;
 use crate::common::kmer_index::kmer_mph::kmer_index::KmerIndex;
@@ -235,15 +239,28 @@ impl<I: EdgeIdHolder> KmerFreeEdgeIndex<I> {
         if !raw_entry.valid() {
             return None;
         }
-        let entry = if kwh.is_minimal() {
-            raw_entry
-        } else {
-            if !graph.contains_edge(raw_entry.edge()) {
-                return None;
-            }
-            raw_entry.conjugate(graph, self.k())
-        };
-        contains_position(graph, entry, kwh.key()).then_some(entry)
+        if kwh.is_minimal() {
+            return contains_position(graph, raw_entry, kwh.key()).then_some(raw_entry);
+        }
+
+        let (data, conjugate) = graph.get_edge_data_with_conjugate(raw_entry.edge())?;
+        let sequence = data.nucls();
+        let k = self.k() as usize;
+        let offset = sequence
+            .size()
+            .wrapping_sub(k)
+            .wrapping_sub(raw_entry.offset() as usize);
+        let entry = EdgeInfo::new(conjugate, offset as u32);
+        if kwh.key().size() != k || offset != entry.offset() as usize || !entry.valid() {
+            // Preserve the legacy check for wrapped offsets and reserved values.
+            return contains_position(graph, entry, kwh.key()).then_some(entry);
+        }
+
+        // Test the owner's reverse view before touching the conjugate cursor.
+        // On a miss, the position index has already fetched all the graph data it needs.
+        (sequence.contains_packed_in_orientation(kwh.key(), offset, true)
+            && (conjugate == raw_entry.edge() || graph.contains_edge(conjugate)))
+        .then_some(entry)
     }
 
     pub fn put_in_index(
@@ -278,6 +295,65 @@ impl<I: EdgeIdHolder> KmerFreeEdgeIndex<I> {
 
     pub(super) fn clear_raw_value(&mut self, idx: usize) {
         self.base.values_mut()[idx].clear();
+    }
+
+    /// Builds positions from the same canonical graph k-mers used to build the
+    /// perfect hash. As upstream, a second occurrence marks the slot removed.
+    pub(super) fn fill_positions_parallel<E: Iterator<Item = EdgeId> + Send>(
+        &mut self,
+        graph: &PositionGraph,
+        ranges: Vec<E>,
+        nthreads: usize,
+    ) {
+        let k = self.k() as usize;
+        let (base, values) = self.base.split_mut();
+        if ranges.is_empty() || values.is_empty() {
+            return;
+        }
+        // Lock disjoint slices of the compact index without making each entry
+        // carry a separate lock or allocating another full index.
+        let slots_per_shard = values.len().div_ceil(1024).next_power_of_two();
+        let shard_shift = slots_per_shard.trailing_zeros();
+        let shards: Vec<_> = values.chunks_mut(slots_per_shard).map(Mutex::new).collect();
+        let workers = nthreads.min(ranges.len());
+        let pending = Mutex::new(VecDeque::from(ranges));
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let shards = &shards;
+                let pending = &pending;
+                scope.spawn(move || {
+                    loop {
+                        let Some(range) =
+                            pending.lock().expect("edge index work queue").pop_front()
+                        else {
+                            break;
+                        };
+                        for edge in range {
+                            let nucls = graph.edge_data(edge).nucls();
+                            for (offset, kmer) in KmerIterator::from_sequence(nucls, k).enumerate()
+                            {
+                                if !kmer.is_minimal() {
+                                    continue;
+                                }
+                                let idx = base.index().seq_idx(&kmer);
+                                if !base.valid(idx) {
+                                    continue;
+                                }
+                                let mut shard = shards[idx >> shard_shift]
+                                    .lock()
+                                    .expect("edge index position shard");
+                                let slot = &mut shard[idx & (slots_per_shard - 1)];
+                                if slot.clean() {
+                                    *slot = EdgeInfo::new(edge, offset as u32);
+                                } else if contains_position(graph, *slot, &kmer) {
+                                    slot.remove();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
 
     pub fn clear(&mut self) {

@@ -47,14 +47,14 @@ where
         }
     }
 
-    fn process_paths(
+    pub(super) fn process_paths(
         &self,
-        first: &MappingPath<EdgeId>,
-        second: &MappingPath<EdgeId>,
+        first: impl IntoIterator<Item = (EdgeId, MappingRange)>,
+        second: impl IntoIterator<Item = (EdgeId, MappingRange)> + Clone,
         read_distance: i32,
     ) {
         for (e1, m1) in first {
-            for (e2, m2) in second {
+            for (e2, m2) in second.clone() {
                 let weight = DeWeight::from((self.weight)(&(e1, e2), &m1, &m2));
                 if !gr(f32::from(weight), 0.0) {
                     continue;

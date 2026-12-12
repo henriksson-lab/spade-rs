@@ -5,8 +5,10 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, HashMap, hash_map::Entry};
+use std::ops::ControlFlow;
 
 use crate::common::adt::bag::Bag;
+use crate::common::adt::small_pod_vector::SmallPodVector;
 
 use super::super::core::coverage::CoverageIndex;
 use super::super::core::debruijn_data::DeBruijnDataMaster;
@@ -72,8 +74,26 @@ impl<'g> PathProcessor<'g> {
         callback: &mut (impl PathCallback + ?Sized),
         edge_depth_bound: usize,
     ) -> i32 {
-        let mut traversal = Traversal::new(self, end, min_len, max_len, callback, edge_depth_bound);
-        (i32::from(self.vertex_limit_exceeded) << 1) | i32::from(traversal.go())
+        let mut report_path = |path: &[EdgeId]| {
+            callback.handle_reversed_path(path);
+            ControlFlow::Continue(())
+        };
+        let mut traversal = Traversal::new(
+            self,
+            end,
+            min_len,
+            max_len,
+            &mut report_path,
+            edge_depth_bound,
+        );
+        (i32::from(self.vertex_limit_exceeded) << 1) | i32::from(traversal.go().is_break())
+    }
+
+    pub(super) fn has_path(&self, end: VertexId, min_len: usize, max_len: usize) -> bool {
+        let mut first_path = |_: &[EdgeId]| ControlFlow::Break(TraversalStop::FoundPath);
+        let mut traversal =
+            Traversal::new(self, end, min_len, max_len, &mut first_path, usize::MAX);
+        matches!(traversal.go(), ControlFlow::Break(TraversalStop::FoundPath))
     }
 }
 
@@ -114,12 +134,17 @@ fn bounded_forward_distances(
     distances
 }
 
-struct Traversal<'a, 'g, C: ?Sized> {
+enum TraversalStop {
+    Limit,
+    FoundPath,
+}
+
+struct Traversal<'a, 'g, F> {
     outer: &'a PathProcessor<'g>,
     end: VertexId,
     min_len: usize,
     max_len: usize,
-    callback: &'a mut C,
+    report_path: &'a mut F,
     edge_depth_bound: usize,
     curr_len: usize,
     call_cnt: usize,
@@ -128,13 +153,13 @@ struct Traversal<'a, 'g, C: ?Sized> {
     usage_limit_triggered: bool,
 }
 
-impl<'a, 'g, C: PathCallback + ?Sized> Traversal<'a, 'g, C> {
+impl<'a, 'g, F: FnMut(&[EdgeId]) -> ControlFlow<TraversalStop>> Traversal<'a, 'g, F> {
     fn new(
         outer: &'a PathProcessor<'g>,
         end: VertexId,
         min_len: usize,
         max_len: usize,
-        callback: &'a mut C,
+        report_path: &'a mut F,
         edge_depth_bound: usize,
     ) -> Self {
         let mut vertex_cnts = Bag::new();
@@ -144,7 +169,7 @@ impl<'a, 'g, C: PathCallback + ?Sized> Traversal<'a, 'g, C> {
             end,
             min_len,
             max_len,
-            callback,
+            report_path,
             edge_depth_bound,
             curr_len: 0,
             call_cnt: 0,
@@ -193,23 +218,24 @@ impl<'a, 'g, C: PathCallback + ?Sized> Traversal<'a, 'g, C> {
         true
     }
 
-    fn go_from(&mut self, vertex: VertexId, min_len: usize) -> bool {
+    fn go_from(&mut self, vertex: VertexId, min_len: usize) -> ControlFlow<TraversalStop> {
         self.call_cnt += 1;
         if self.call_cnt >= PathProcessor::MAX_CALL_CNT {
-            return true;
+            return ControlFlow::Break(TraversalStop::Limit);
         }
         if vertex == self.outer.start && self.curr_len >= min_len {
-            self.callback.handle_reversed_path(&self.reversed_edge_path);
+            (self.report_path)(&self.reversed_edge_path)?;
         }
 
         let graph = self.outer.graph;
         let distances = &self.outer.distances;
-        let mut incoming = Vec::with_capacity(4);
-        incoming.extend(
-            graph
-                .incoming_edges(vertex)
-                .filter(|&edge| distances.contains_key(&graph.edge_start(edge))),
-        );
+        let mut incoming = SmallPodVector::<EdgeId, 4>::new();
+        for edge in graph.incoming_edges(vertex) {
+            if distances.contains_key(&graph.edge_start(edge)) {
+                incoming.push_back(edge);
+            }
+        }
+        // Keep adjacency order for ties because the traversal can hit its call limit.
         incoming.sort_by(|&first, &second| {
             let first_dist = distances[&graph.edge_start(first)];
             let second_dist = distances[&graph.edge_start(second)];
@@ -221,35 +247,37 @@ impl<'a, 'g, C: PathCallback + ?Sized> Traversal<'a, 'g, C> {
             })
         });
 
-        for edge in incoming {
+        for &edge in &incoming {
             let start = graph.edge_start(edge);
             if self.can_go(edge, start) {
                 self.push(edge, start);
-                let call_limit_triggered = self.go_from(start, min_len);
+                let outcome = self.go_from(start, min_len);
                 self.pop();
-                if call_limit_triggered {
-                    return true;
-                }
+                outcome?;
             }
         }
-        false
+        ControlFlow::Continue(())
     }
 
-    fn go(&mut self) -> bool {
+    fn go(&mut self) -> ControlFlow<TraversalStop> {
         if !self
             .outer
             .distances
             .get(&self.end)
             .is_some_and(|&dist| dist <= self.max_len)
         {
-            return false;
+            return ControlFlow::Continue(());
         }
-        let call_limit_triggered = self.go_from(self.end, self.min_len);
+        let outcome = self.go_from(self.end, self.min_len);
         debug_assert_eq!(self.curr_len, 0);
         debug_assert!(self.reversed_edge_path.is_empty());
         self.vertex_cnts.take(&self.end);
         debug_assert_eq!(self.vertex_cnts.size(), 0);
-        call_limit_triggered || self.usage_limit_triggered
+        outcome?;
+        if self.usage_limit_triggered {
+            return ControlFlow::Break(TraversalStop::Limit);
+        }
+        ControlFlow::Continue(())
     }
 }
 

@@ -1,5 +1,6 @@
 // C ABI adapter for the BooPHF header vendored by SPAdes.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -16,6 +17,12 @@
 #include <vector>
 
 #include "boomphf/BooPHF.h"
+#ifdef SPADES_BOOPHF_POPCNT
+#include <cpuid.h>
+#endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #define XXH_INLINE_ALL
 #include "xxh/xxhash.h"
 
@@ -36,6 +43,13 @@ enum Status : int { ok, stream_error, invalid_archive, out_of_memory, native_err
 
 constexpr double build_gamma = 4.0;
 constexpr int default_levels = 25;
+
+#ifdef SPADES_BOOPHF_POPCNT
+const bool use_popcnt = []() {
+    unsigned eax, ebx, ecx, edx;
+    return __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_POPCNT) != 0;
+}();
+#endif
 
 struct Record {
     const unsigned char *data;
@@ -69,6 +83,22 @@ class RecordIterator {
 };
 
 using NativeMphf = boomphf::mphf<RecordHasher>;
+
+unsigned build_threads(unsigned requested, std::size_t ranges) {
+#ifdef _OPENMP
+    // Rust can call the single-range builder concurrently. Avoid starting
+    // another team when the caller already runs inside an OpenMP team.
+    if (!omp_in_parallel()) {
+        return static_cast<unsigned>(std::min<std::size_t>({
+            requested, ranges, std::numeric_limits<int>::max(),
+        }));
+    }
+#else
+    (void) requested;
+    (void) ranges;
+#endif
+    return 1;
+}
 
 struct Header {
     double gamma = build_gamma;
@@ -293,13 +323,13 @@ extern "C" int spades_boophf_build(
             }
         }
         if (total != 0) {
-            if (total >= std::numeric_limits<std::size_t>::max() / 4)
+            if (threads == 0 || total >= std::numeric_limits<std::size_t>::max() / 4)
                 return native_error;
             handle->mphf = std::make_unique<NativeMphf>(total, NativeMphf::Ignore, build_gamma);
             if (native_ranges.size() == 1)
                 handle->mphf->build(native_ranges.front());
             else
-                handle->mphf->build(native_ranges, threads);
+                handle->mphf->build(native_ranges, build_threads(threads, native_ranges.size()));
         }
         *out = handle.release();
         return ok;
@@ -316,7 +346,12 @@ extern "C" std::uint64_t spades_boophf_lookup(
         const auto &handle = *static_cast<const Handle *>(self);
         if (!handle.mphf)
             return NativeMphf::NOT_FOUND;
-        const auto idx = handle.mphf->lookup(boomphf::hash_pair_t{high, low});
+        const boomphf::hash_pair_t hash{high, low};
+#ifdef SPADES_BOOPHF_POPCNT
+        const auto idx = use_popcnt ? handle.mphf->lookup_popcnt(hash) : handle.mphf->lookup(hash);
+#else
+        const auto idx = handle.mphf->lookup(hash);
+#endif
         return idx < handle.mphf->size() ? idx : NativeMphf::NOT_FOUND;
     } catch (...) {
         return NativeMphf::NOT_FOUND;

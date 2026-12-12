@@ -562,3 +562,49 @@ All three IonHammer runs produced identical corrected FASTA bytes. The patched b
 The patched K33 iteration reproduced all 55 pre-change Rust sequence and graph artifacts byte for byte. It matched 54 pinned artifacts byte for byte and matched the remaining component diagnostic by oriented sequence, edge ID, and other metadata after normalizing its order and ordinal labels. Compared with pinned SPAdes, the patched run used 7.2% less CPU time, 7.6% fewer cycles, and 3.9% less peak RSS. The original and patched Rust runs used different cores on the same socket, with the original Rust and pinned C++ bound to the same core. Wall-clock times reflect shared host load.
 
 Aligning cycle samples with stage traces places most of the Rust before-to-after savings in paired information counting and distance estimation. The patched build used about 414 billion cycles for graph construction versus 369 billion upstream. Faster gap closing, mismatch correction, and paired information counting offset the construction gap on this workload. The raw counters, profiles, and replay commands are in `/tmp/spades-perf-k33.NA2kBJ` and `/tmp/spades-perf-ion.gthxoG`.
+
+## metaSPAdes memory follow-up
+
+Replayed BMock12 with the same 200,000 original-quality read pairs, K21 and K33, and one thread. All 17 checked outputs matched pinned SPAdes byte for byte.
+
+| Release build | Peak RSS | CPU seconds | Wall time | User-mode cycles | User-mode cache misses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pinned SPAdes | 926 MiB | 652.8 | 14m39s | 1,663 billion | 5.49 billion |
+| Rust before | 1,071 MiB | 578.8 | 18m22s | 1,460 billion | 4.82 billion |
+| Rust after | 919 MiB | 474.5 | 12m36s | 1,271 billion | 4.16 billion |
+
+Process RSS samples aligned with the stage traces show K33 extension-index construction falling from 921 MiB to 543 MiB after bounding owned k-mer read windows. The overall Rust peak remained in mismatch correction and fell by 152 MiB after also releasing the extension index, detached edge indexes, and packed build inputs at their last use. The runs overlapped on a shared host, so the timing and hardware counter differences are indicative. Raw samples, counters, and artifact comparisons are in `/tmp/spades-meta-rss.7qiL5z`.
+
+## BMock12 one- and eight-thread benchmark
+
+Compared consecutive release runs on the same 200,000 BMock12 read pairs with `--meta --only-assembler -k 21,33 -m 16 --trace-time`. One-thread runs used CPU 4. Eight-thread runs used physical cores 4–11 on the same socket. Each Rust baseline matched all 17 checked artifacts from the same-thread upstream run.
+
+| Release build | Threads | Wall time | CPU seconds | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Pinned SPAdes | 1 | 7m33s | 450.8 | 926 MiB |
+| Rust baseline | 1 | 7m12s | 431.8 | 919 MiB |
+| Rust optimized | 1 | 6m21s | 380.4 | 923 MiB |
+| Pinned SPAdes | 8 | 1m36s | 480.8 | 1,332 MiB |
+| Rust baseline | 8 | 2m50s | 433.0 | 1,068 MiB |
+| Rust optimized | 8 | 2m19s | 376.1 | 1,278 MiB |
+
+The baseline sped up 2.5× from one to eight threads, compared with 4.7× for upstream. At eight threads the three K33 gap-closer stages took 48.4 seconds in Rust and 11.3 seconds upstream. Their nested Rust read mapping already took less time. Direct edge-index refill still packs its inputs and fills its positions serially, and the BooPHF bridge compiles without OpenMP. Graph construction and mismatch correction account for further portions of the elapsed-time gap.
+
+The optimization batch clears canonical masks in one orientation, adds a CPU-dispatched POPCNT lookup for BooPHF on x86-64, verifies reverse edge lookups against the stored sequence, reuses bounded local single-lane paired mappings, and reduces allocations in bounded path search. All 17 optimized artifacts matched both upstream and the frozen Rust baseline at each thread count. The K21 binary contigs matched frozen Rust, and the K33 library metadata including insert-size histograms matched upstream after normalizing paths. The one-thread trace recorded four cached passes at 0.35 seconds total, and the two K33 paired-counting stages fell from 64.5 to 32.7 seconds combined. The batch reduced user-mode cycles by 12% at one thread and 10% at eight threads. These results measure the batch on the shared Linux host.
+
+Repeated both eight-thread Rust builds with per-process RSS sampling. The baseline took 2m28s, 389.9 CPU seconds, and 1,285 MiB peak RSS. The optimized run took 2m32s, 393.2 CPU seconds, and 1,278 MiB. Both peaks occurred in K33 mismatch correction and both runs matched the 17 pinned artifacts. The initial eight-thread speed and memory deltas varied on replay. The remaining scaling gap is concentrated in stages that rebuild edge indexes, especially gap closing.
+
+The replay command, GNU time and `perf stat` logs, stage traces, and comparisons are in `/tmp/spades-bmock12-thread-bench.zHc96L`.
+
+## Restore upstream parallel assembly work
+
+Restored parallel graph k-mer packing, BooPHF bitmap construction, position filling, extension-mask clearing, perfect-loop candidate scanning, and gap candidate preparation. Linux GNU builds use GCC's OpenMP runtime when available. BooPHF collects its bounded fast-mode records in parallel, restores input order after the barrier, and inserts into the final map in order. Position updates use disjoint locked slices of the compact index and preserve duplicate-slot removal. Construction also fills both sides of each conjugate edge pair in a single coverage walk.
+
+| BMock12 release, eight physical cores | Wall time | CPU seconds | Peak RSS |
+| --- | ---: | ---: | ---: |
+| Pinned SPAdes, earlier run | 1m36s | 480.8 | 1,332 MiB |
+| Pinned SPAdes, refreshed run | 1m52s | 481.4 | 1,332 MiB |
+| Rust, initial parallel batch | 1m48s | 430.5 | 1,137 MiB |
+| Rust, final parallel batch | 1m31s | 404.5 | 1,132 MiB |
+
+The final Rust run reproduced all 17 BMock12 artifacts byte for byte, matched the K21 binary contigs from the preceding Rust build, and matched upstream K33 library metadata including insert-size histograms after normalizing paths. K33 gap closing dropped from 37.1–41.9 seconds before restoring parallelism to 14.4 seconds. The five direct perfect-hash builds dropped from 15.8 seconds in the initial parallel batch to 7.2 seconds in the final batch. The C++ probe compared serialized one- and eight-thread hash indexes and queried mixed hits and misses, including duplicate keys and fast-mode overflow. The benchmark logs are under `parallel-8`, `pinned-current-8`, and `parallel-final-8` in the same scratch directory.

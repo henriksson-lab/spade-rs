@@ -399,10 +399,12 @@ impl<'a, M: MphfBackend> UnbranchingPathExtractor<'a, M> {
         })
     }
 
-    pub fn collect_loops(&self, nchunks: usize) -> io::Result<Vec<Sequence>> {
-        let _scope = scope("UnbranchingPathExtractor::CollectLoops", "");
+    fn scan_loop_starts(
+        &self,
+        readers: Vec<RawKmerIterator<RtSeq>>,
+    ) -> io::Result<Vec<KeyWithHash<'_, M>>> {
         let mut starts = Vec::new();
-        for mut reader in self.origin.kmer_readers(nchunks)? {
+        for mut reader in readers {
             while let Some(words) = reader.next_record()? {
                 let key = self
                     .origin
@@ -412,6 +414,16 @@ impl<'a, M: MphfBackend> UnbranchingPathExtractor<'a, M> {
                 }
             }
         }
+        Ok(starts)
+    }
+
+    fn finish_loops<'k>(
+        &self,
+        starts: impl IntoIterator<Item = KeyWithHash<'k, M>>,
+    ) -> io::Result<Vec<Sequence>>
+    where
+        M: 'k,
+    {
         let mut result = Vec::new();
         let mut builder = SequenceBuilder::default();
         for key in starts {
@@ -422,7 +434,6 @@ impl<'a, M: MphfBackend> UnbranchingPathExtractor<'a, M> {
             for sequence in self.construct_loop_from_vertex(&minimal, &mut builder) {
                 let reverse = sequence.reverse_complement();
                 self.origin.remove_sequence(&sequence);
-                self.origin.remove_sequence(&reverse);
                 result.push(if sequence < reverse {
                     reverse
                 } else {
@@ -431,6 +442,51 @@ impl<'a, M: MphfBackend> UnbranchingPathExtractor<'a, M> {
             }
         }
         Ok(result)
+    }
+
+    pub fn collect_loops(&self, nchunks: usize) -> io::Result<Vec<Sequence>> {
+        let _scope = scope("UnbranchingPathExtractor::CollectLoops", "");
+        let starts = self.scan_loop_starts(self.origin.kmer_readers(nchunks)?)?;
+        self.finish_loops(starts)
+    }
+
+    fn collect_loops_with_threads(
+        &self,
+        nchunks: usize,
+        nthreads: usize,
+    ) -> io::Result<Vec<Sequence>>
+    where
+        M: Sync,
+    {
+        let _scope = scope("UnbranchingPathExtractor::CollectLoops", "");
+        let readers = self.origin.kmer_readers(nchunks)?;
+        if nthreads <= 1 || readers.len() <= 1 {
+            return self.finish_loops(self.scan_loop_starts(readers)?);
+        }
+
+        let readers_per_worker = readers.len().div_ceil(nthreads);
+        let starts = thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut readers = readers.into_iter();
+            while readers.len() != 0 {
+                let chunk = readers.by_ref().take(readers_per_worker).collect();
+                workers.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || self.scan_loop_starts(chunk))?,
+                );
+            }
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .map_err(|_| io::Error::other("perfect loop scan worker panicked"))?
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+
+        // Consume candidates in reader order and clear each loop before choosing the next.
+        self.finish_loops(starts.into_iter().flatten())
     }
 
     pub fn extract_unbranching_paths_and_loops(&self, nchunks: usize) -> io::Result<Vec<Sequence>> {
@@ -653,7 +709,9 @@ impl<'a, M: MphfBackend> DeBruijnGraphExtensionConstructor<'a, M> {
         let extractor = UnbranchingPathExtractor::new(self.origin, self.kmer_size);
         let mut edges = extractor.extract_unbranching_paths_with_threads(nchunks, nthreads)?;
         if keep_perfect_loops {
-            extractor.add_loops(&mut edges, nchunks)?;
+            self.origin
+                .remove_sequences_with_threads(&edges, nthreads)?;
+            edges.extend(extractor.collect_loops_with_threads(nchunks, nthreads)?);
         }
         self.construct_from_edges(edges);
         Ok(())

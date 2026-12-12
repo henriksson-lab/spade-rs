@@ -11,7 +11,7 @@ use crate::common::{
             debruijn_graph_constructor::DeBruijnGraphExtensionConstructor,
             early_simplification::{EarlyLowComplexityClipperProcessor, EarlyTipClipperProcessor},
         },
-        graph_support::coverage_filling::fill_coverage_and_flanking_from_phm,
+        graph_support::coverage_filling::fill_conjugate_coverage_and_flanking_from_phm,
     },
     configs::{config_common::InfoTree, launch_info::PipelineType},
     io::{
@@ -424,6 +424,7 @@ impl<C: ConstructionContext> StagePhase<C, ConstructionStorage> for Construction
                 let index = storage.extension.as_ref().expect("extension index phase");
                 DeBruijnGraphExtensionConstructor::new(&mut pack.graph, index)
                     .construct_graph_parallel(storage.params.keep_perfect_loops, nthreads)?;
+                storage.extension = None;
             }
             Self::PhmCoverageFiller => {
                 let kmers = storage.kmers.as_ref().expect("k-mer counting phase");
@@ -435,7 +436,7 @@ impl<C: ConstructionContext> StagePhase<C, ConstructionStorage> for Construction
                 )?;
 
                 let pack = context.graph_pack_mut();
-                fill_coverage_and_flanking_from_phm(
+                fill_conjugate_coverage_and_flanking_from_phm(
                     &coverage,
                     &mut pack.graph,
                     &pack.flanking_coverage,

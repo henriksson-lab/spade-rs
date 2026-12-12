@@ -5,6 +5,7 @@
 
 use std::io;
 use std::iter::Peekable;
+use std::thread;
 
 use super::edge_info_updater::EdgeInfoUpdater;
 use super::edge_position_index::{EdgeIdHolder, KmerFreeEdgeIndex, PositionGraph};
@@ -23,6 +24,7 @@ use crate::common::kmer_index::ph_map::storing_traits::{InvertableStoring, Stori
 use crate::common::sequence::rtseq::RtSeq;
 use crate::common::sequence::seq_common::SeqElementType;
 use crate::common::utils::filesystem::temporary::TmpDir;
+use crate::common::utils::perf::serial_time_trace::scope;
 
 pub struct DeBruijnGraphKmerSplitter<'a, F = StoringTypeFilter<InvertableStoring>> {
     sorting: RtSeqKmerSplitter,
@@ -196,26 +198,79 @@ impl KmerGraphStorage {
     ) -> io::Result<Self> {
         check_k(k as usize)?;
         let width = RtSeq::get_data_size(k as usize);
-        let mut total_kmers = 0_usize;
-        let mut packed = Vec::new();
-        for bucket in buckets {
-            let mut words = Vec::new();
-            for edge in bucket {
-                let nucls = graph.edge_data(edge).nucls();
-                for kmer in KmerIterator::from_sequence(nucls, k as usize).filter(RtSeq::is_minimal)
-                {
-                    words.try_reserve(width).map_err(io::Error::other)?;
-                    words.extend_from_slice(&kmer.data()[..width]);
-                }
-            }
-            total_kmers = total_kmers
-                .checked_add(words.len() / width)
-                .ok_or_else(|| io::Error::other("too many graph k-mers"))?;
-            packed.push(words);
+        Self::from_packed(
+            k,
+            width,
+            buckets
+                .into_iter()
+                .map(|bucket| Self::pack_bucket(graph, k, width, bucket))
+                .collect::<io::Result<_>>()?,
+        )
+    }
+
+    fn new_parallel<E: Iterator<Item = EdgeId> + Send>(
+        graph: &PositionGraph,
+        k: u32,
+        mut buckets: Vec<E>,
+        nthreads: usize,
+    ) -> io::Result<Self> {
+        if nthreads <= 1 || buckets.len() <= 1 {
+            return Self::new(graph, k, buckets);
         }
+        check_k(k as usize)?;
+        let width = RtSeq::get_data_size(k as usize);
+        let chunk_size = buckets.len().div_ceil(nthreads);
+        let packed = thread::scope(|scope| {
+            let workers: Vec<_> = buckets
+                .chunks_mut(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter_mut()
+                            .map(|bucket| Self::pack_bucket(graph, k, width, bucket))
+                            .collect::<io::Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            let mut packed = Vec::new();
+            for worker in workers {
+                packed.extend(
+                    worker
+                        .join()
+                        .expect("graph k-mer packing worker panicked")?,
+                );
+            }
+            Ok::<_, io::Error>(packed)
+        })?;
+        Self::from_packed(k, width, packed)
+    }
+
+    fn pack_bucket(
+        graph: &PositionGraph,
+        k: u32,
+        width: usize,
+        edges: impl Iterator<Item = EdgeId>,
+    ) -> io::Result<Vec<SeqElementType>> {
+        let mut words = Vec::new();
+        for edge in edges {
+            let nucls = graph.edge_data(edge).nucls();
+            for kmer in KmerIterator::from_sequence(nucls, k as usize).filter(RtSeq::is_minimal) {
+                words.try_reserve(width).map_err(io::Error::other)?;
+                words.extend_from_slice(&kmer.data()[..width]);
+            }
+        }
+        Ok(words)
+    }
+
+    fn from_packed(k: u32, width: usize, buckets: Vec<Vec<SeqElementType>>) -> io::Result<Self> {
+        let total_kmers = buckets.iter().try_fold(0_usize, |count, words| {
+            count
+                .checked_add(words.len() / width)
+                .ok_or_else(|| io::Error::other("too many graph k-mers"))
+        })?;
         Ok(Self {
             k,
-            buckets: packed,
+            buckets,
             total_kmers,
         })
     }
@@ -249,8 +304,17 @@ pub struct KmerFullGraphStorage(KmerGraphStorage);
 
 impl KmerFullGraphStorage {
     pub fn new(graph: &PositionGraph, k: u32, num_buckets: usize) -> io::Result<Self> {
+        Self::with_threads(graph, k, num_buckets, 1)
+    }
+
+    fn with_threads(
+        graph: &PositionGraph,
+        k: u32,
+        num_buckets: usize,
+        nthreads: usize,
+    ) -> io::Result<Self> {
         let ranges = IterationHelper::<_, EdgeId>::new(graph).ranges(num_buckets.max(1));
-        KmerGraphStorage::new(graph, k, ranges).map(Self)
+        KmerGraphStorage::new_parallel(graph, k, ranges, nthreads).map(Self)
     }
 }
 
@@ -263,12 +327,25 @@ impl KmerPartialGraphStorage {
         edges: &[EdgeId],
         num_buckets: usize,
     ) -> io::Result<Self> {
+        Self::with_threads(graph, k, edges, num_buckets, 1)
+    }
+
+    fn with_threads(
+        graph: &PositionGraph,
+        k: u32,
+        edges: &[EdgeId],
+        num_buckets: usize,
+        nthreads: usize,
+    ) -> io::Result<Self> {
         if num_buckets <= 1 {
             return KmerGraphStorage::new(graph, k, [edges.iter().copied()]).map(Self);
         }
         let chunk_size = (edges.len() / num_buckets).max(1);
-        let ranges = edges.chunks(chunk_size).map(|edges| edges.iter().copied());
-        KmerGraphStorage::new(graph, k, ranges).map(Self)
+        let ranges = edges
+            .chunks(chunk_size)
+            .map(|edges| edges.iter().copied())
+            .collect();
+        KmerGraphStorage::new_parallel(graph, k, ranges, nthreads).map(Self)
     }
 }
 
@@ -288,9 +365,27 @@ impl GraphPositionFillingIndexBuilder {
         index: &mut KmerFreeEdgeIndex<I>,
         graph: &PositionGraph,
     ) -> io::Result<()> {
-        let storage = KmerFullGraphStorage::new(graph, index.k(), self.num_buckets())?;
-        index.install_index(self.build_direct(&storage.0)?);
-        EdgeInfoUpdater.update_all(graph, index);
+        let built = {
+            let storage = {
+                let _scope = scope("Edge index k-mer packing", "full");
+                KmerFullGraphStorage::with_threads(
+                    graph,
+                    index.k(),
+                    self.num_buckets(),
+                    self.nthreads,
+                )?
+            };
+            self.build_direct(&storage.0)?
+        };
+        index.install_index(built);
+        let _scope = scope("Edge index position filling", "full");
+        if self.nthreads == 1 {
+            EdgeInfoUpdater.update_all(graph, index);
+        } else {
+            let ranges =
+                IterationHelper::<_, EdgeId>::new(graph).ranges(self.nthreads.saturating_mul(16));
+            index.fill_positions_parallel(graph, ranges, self.nthreads);
+        }
         Ok(())
     }
 
@@ -300,9 +395,34 @@ impl GraphPositionFillingIndexBuilder {
         graph: &PositionGraph,
         edges: &[EdgeId],
     ) -> io::Result<()> {
-        let storage = KmerPartialGraphStorage::new(graph, index.k(), edges, self.num_buckets())?;
-        index.install_index(self.build_direct(&storage.0)?);
-        EdgeInfoUpdater.update(graph, index, edges);
+        let built = {
+            let storage = {
+                let _scope = scope("Edge index k-mer packing", "partial");
+                KmerPartialGraphStorage::with_threads(
+                    graph,
+                    index.k(),
+                    edges,
+                    self.num_buckets(),
+                    self.nthreads,
+                )?
+            };
+            self.build_direct(&storage.0)?
+        };
+        index.install_index(built);
+        let _scope = scope("Edge index position filling", "partial");
+        if self.nthreads == 1 {
+            EdgeInfoUpdater.update(graph, index, edges);
+        } else {
+            let chunk_size = edges
+                .len()
+                .div_ceil(self.nthreads.saturating_mul(16))
+                .max(1);
+            let ranges = edges
+                .chunks(chunk_size)
+                .map(|range| range.iter().copied())
+                .collect();
+            index.fill_positions_parallel(graph, ranges, self.nthreads);
+        }
         Ok(())
     }
 
@@ -349,6 +469,7 @@ impl GraphPositionFillingIndexBuilder {
     }
 
     fn build_direct(&self, storage: &KmerGraphStorage) -> io::Result<KmerIndex<RtSeq, Boophf>> {
+        let _scope = scope("Edge index perfect hash construction", "");
         let width = RtSeq::get_data_size(storage.k() as usize);
         let threads = u32::try_from(self.nthreads).map_err(io::Error::other)?;
         let ranges: Vec<_> = (0..storage.num_buckets())

@@ -426,13 +426,22 @@ impl Sequence {
     }
 
     pub(crate) fn contains_packed(&self, kmer: &RtSeq, offset: usize) -> bool {
+        self.contains_packed_in_orientation(kmer, offset, false)
+    }
+
+    pub(crate) fn contains_packed_in_orientation(
+        &self,
+        kmer: &RtSeq,
+        offset: usize,
+        reverse_complement: bool,
+    ) -> bool {
         let length = kmer.size();
         let size = self.size();
         if offset > size || length > size - offset {
             return false;
         }
 
-        let reverse = self.rtl();
+        let reverse = self.rtl() ^ reverse_complement;
         let from = self.from();
         let words = self.data();
         for (i, start) in (0..length).step_by(ST_N).enumerate() {

@@ -5,7 +5,7 @@
 
 use crate::common::assembly_graph::core::graph::Graph;
 use crate::common::assembly_graph::core::graph_core::EdgeId;
-use crate::common::assembly_graph::paths::path_utils::get_all_paths_between_edges;
+use crate::common::assembly_graph::paths::path_utils::has_path_between_edges;
 use crate::common::library::library::SequencingLibrary;
 use crate::common::library::library_data::LibraryData;
 use crate::common::math::xmath::{gr, le};
@@ -102,8 +102,7 @@ impl<'a> PairInfoImprover<'a> {
         let length = self.graph.edge_length(first) as i32;
         let variance = f64::from(p1.var + p2.var);
         let length_f64 = f64::from(length);
-        let paths_exist =
-            |min, max| !get_all_paths_between_edges(self.graph, first, second, min, max).is_empty();
+        let paths_exist = |min, max| has_path_between_edges(self.graph, first, second, min, max);
         if le(distance, length_f64 + variance) && le(length_f64, distance + variance) {
             self.graph.edge_end(first) == self.graph.edge_start(second)
                 || paths_exist(0, (distance - length_f64 + variance).ceil() as usize)

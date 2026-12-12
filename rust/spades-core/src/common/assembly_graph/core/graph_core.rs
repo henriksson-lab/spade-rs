@@ -452,6 +452,15 @@ impl<M: DataMaster> GraphCore<M> {
         self.estorage.get(edge.int_id()).map(|entry| &entry.data)
     }
 
+    pub(crate) fn get_edge_data_with_conjugate(
+        &self,
+        edge: EdgeId,
+    ) -> Option<(&M::EdgeData, EdgeId)> {
+        self.estorage
+            .get(edge.int_id())
+            .map(|entry| (&entry.data, entry.conjugate))
+    }
+
     pub fn edge_data_mut(&mut self, edge: EdgeId) -> &mut M::EdgeData {
         &mut self.edge_mut(edge).data
     }

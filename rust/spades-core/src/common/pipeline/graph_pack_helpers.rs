@@ -25,6 +25,7 @@ pub fn clear_quality(pack: &GraphPack) {
 pub fn ensure_index(pack: &mut GraphPack) -> io::Result<()> {
     let handler = pack.edge_index_handler();
     if !pack.is_attached(handler) {
+        pack.edge_index.clear();
         pack.edge_index.refill(&pack.graph)?;
         pack.set_attached(handler, true);
     }

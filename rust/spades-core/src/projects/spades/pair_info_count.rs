@@ -25,7 +25,8 @@ use crate::common::{
     io::dataset_support::read_converter::SequencingLibraryT,
     library::{library::DataSet, library_data::LibraryData, library_fwd::LibraryType},
     paired_info::paired_info_utils::{
-        collect_lib_information, fill_edge_pair_filter, fill_paired_index,
+        PairedMappingCache, collect_lib_information_with_cache, fill_edge_pair_filter_with_cache,
+        fill_paired_index_with_cache,
     },
     pipeline::{
         graph_pack::GraphPack,
@@ -211,13 +212,20 @@ impl PairInfoCount {
         index: usize,
         edge_length_threshold: usize,
         readers: usize,
+        local_replay: bool,
     ) -> io::Result<bool> {
         let mapper = prepare_mapping(
             map_lib,
             choose_proper_mapper(&pack.graph, &pack.edge_index, &pack.kmer_mapper, reads),
         )?;
+        let data = reads.data();
+        let cache = if local_replay && data.binary_reads_info.chunk_num == 1 {
+            PairedMappingCache::for_read_count(data.read_count)
+        } else {
+            None
+        };
         let mut edgepairs = 0;
-        if !collect_lib_information(
+        if !collect_lib_information_with_cache(
             &pack.graph,
             map_lib,
             mapper.as_ref(),
@@ -225,21 +233,24 @@ impl PairInfoCount {
             reads,
             edge_length_threshold,
             readers,
+            cache.as_ref(),
         )? {
             reads.data_mut().mean_insert_size = 0.0;
             return Ok(false);
         }
 
+        let cache = cache.and_then(PairedMappingCache::finish);
         let config = &self.config;
         let filter =
             if config.raw_filter_threshold > 0 && reads.library_type() == LibraryType::PairedEnd {
-                Some(fill_edge_pair_filter(
+                Some(fill_edge_pair_filter_with_cache(
                     &pack.graph,
                     mapper.as_ref(),
                     reads,
                     edgepairs,
                     map_lib,
                     readers,
+                    cache.as_ref(),
                 )?)
             } else {
                 None
@@ -253,7 +264,7 @@ impl PairInfoCount {
             } else {
                 0
             };
-            fill_paired_index(
+            fill_paired_index_with_cache(
                 &pack.graph,
                 map_lib,
                 mapper.as_ref(),
@@ -264,6 +275,7 @@ impl PairInfoCount {
                 rounding,
                 true,
                 readers,
+                cache.as_ref(),
             )?;
         }
         Ok(true)
@@ -348,6 +360,7 @@ impl PairInfoCount {
         context: &mut AssemblyContext,
         map_lib: &dyn MapLibBase,
         readers: usize,
+        local_replay: bool,
     ) -> io::Result<()> {
         let mode = context.launch.mode;
         let mut length_threshold = self.config.min_edge_length;
@@ -385,6 +398,7 @@ impl PairInfoCount {
                     index,
                     length_threshold,
                     readers,
+                    local_replay,
                 )?
             {
                 continue;
@@ -413,12 +427,22 @@ impl PairInfoCount {
         map_lib: &dyn MapLibBase,
         readers: usize,
     ) -> io::Result<()> {
+        self.execute_impl(context, map_lib, readers, false)
+    }
+
+    fn execute_impl(
+        &self,
+        context: &mut AssemblyContext,
+        map_lib: &dyn MapLibBase,
+        readers: usize,
+        local_replay: bool,
+    ) -> io::Result<()> {
         init_rr_indices(&mut context.pack);
         prepare_mapping(
             map_lib,
             ensure_basic_mapping(&mut context.pack, !context.launch.frugal),
         )?;
-        let result = self.execute_libraries(context, map_lib, readers);
+        let result = self.execute_libraries(context, map_lib, readers, local_replay);
         detach_edge_index(&mut context.pack);
         result
     }
@@ -447,6 +471,6 @@ impl AssemblyStage<AssemblyContext> for PairInfoCount {
         _: Option<&str>,
         _: &SavesPolicy,
     ) -> io::Result<()> {
-        self.execute(context, &MapLibFunc, 0)
+        self.execute_impl(context, &MapLibFunc, 0, true)
     }
 }

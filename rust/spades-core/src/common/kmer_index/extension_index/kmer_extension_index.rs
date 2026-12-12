@@ -3,7 +3,7 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
-use std::{fmt, io};
+use std::{fmt, io, thread};
 
 use super::inout_mask::InOutMask;
 use crate::common::io::kmers::kmer_iterator::{
@@ -217,9 +217,40 @@ impl<M: MphfBackend> DeBruijnExtensionIndex<M> {
 
     pub fn remove_sequences(&self, sequences: &[Sequence]) {
         for sequence in sequences {
+            // The reverse complement visits the same canonical mask slots.
             self.remove_sequence(sequence);
-            self.remove_sequence(&sequence.reverse_complement());
         }
+    }
+
+    pub(crate) fn remove_sequences_with_threads(
+        &self,
+        sequences: &[Sequence],
+        nthreads: usize,
+    ) -> io::Result<()>
+    where
+        M: Sync,
+    {
+        if nthreads <= 1 || sequences.len() <= 1 {
+            self.remove_sequences(sequences);
+            return Ok(());
+        }
+
+        let chunk_size = sequences.len().div_ceil(nthreads);
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for chunk in sequences.chunks(chunk_size) {
+                // Overlapping endpoints only cause repeated atomic stores of zero.
+                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    self.remove_sequences(chunk);
+                })?);
+            }
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("extension mask clearing worker panicked"))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn check_outgoing(&self, key: &KeyWithHash<'_, M>, nucl: u8) -> bool {

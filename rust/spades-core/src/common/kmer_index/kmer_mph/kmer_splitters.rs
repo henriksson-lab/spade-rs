@@ -330,6 +330,7 @@ impl<F: KmerFilter + Sync, I: PackedKmerInput> KmerSplitter<RtSeq>
             self.splitter.sorting.dump_buffers(&out)?;
         }
 
+        self.kmers.clear();
         self.splitter.clear_buffers();
         Ok(out)
     }

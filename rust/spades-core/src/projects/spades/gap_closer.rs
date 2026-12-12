@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::sync::Mutex;
+use std::thread;
 
 use crate::common::alignment::{
     edge_index::EdgeIndex,
@@ -20,6 +21,7 @@ use crate::common::assembly_graph::{
         debruijn_data::DeBruijnDataMaster,
         graph::{EdgeId, Graph},
         graph_core::GraphCore,
+        graph_iterators::IterationHelper,
         observable_graph::HandlerId,
     },
     paths::mapping_path::MappingPath,
@@ -46,9 +48,59 @@ use crate::common::pipeline::{
 };
 use crate::common::sequence::sequence::Sequence;
 use crate::common::stages::construction::ConstructionContext;
+use crate::common::utils::perf::serial_time_trace::scope;
 
 type GapGraph = GraphCore<DeBruijnDataMaster>;
 type TipMap = BTreeMap<EdgeId, EdgeId>;
+
+fn prepare_edges<T: Default + Send>(
+    graph: &GapGraph,
+    threads: usize,
+    collect: impl Fn(&mut T, EdgeId) + Sync,
+    merge: impl Fn(&mut T, T),
+) -> T {
+    let mut result = T::default();
+    if threads > 1 {
+        let ranges = IterationHelper::<_, EdgeId>::new(graph).ranges(threads);
+        if ranges.len() > 1 {
+            let mut ranges = ranges.into_iter();
+            let first = ranges
+                .next()
+                .expect("gap preparation has at least one range");
+            let collect = &collect;
+            thread::scope(|scope| {
+                let workers: Vec<_> = ranges
+                    .map(|range| {
+                        scope.spawn(move || {
+                            let mut local = T::default();
+                            for edge in range {
+                                collect(&mut local, edge);
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                for edge in first {
+                    collect(&mut result, edge);
+                }
+                for worker in workers {
+                    merge(&mut result, worker.join().expect("gap preparation worker"));
+                }
+            });
+            return result;
+        }
+    }
+    for edge in graph.edges() {
+        collect(&mut result, edge);
+    }
+    result
+}
+
+fn record_tip(out_tips: &mut TipMap, edge: EdgeId, tip: EdgeId) {
+    // The serial scan visits tips in ascending edge ID order.
+    let previous = out_tips.entry(edge).or_insert(tip);
+    *previous = (*previous).min(tip);
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GapClosingConfig {
@@ -146,27 +198,35 @@ impl<'g> GapCloserPairedIndexFiller<'g> {
         }
     }
 
-    fn prepare_tip_map(graph: &GapGraph, max_dist_to_tip: usize) -> TipMap {
-        let mut out_tips = TipMap::new();
-        for edge in graph.edges() {
-            if !graph.is_dead_end(graph.edge_end(edge)) {
-                continue;
-            }
-            out_tips.entry(edge).or_insert(edge);
-            let mut stack = vec![(edge, 0)];
-            while let Some((edge_to_check, dist)) = stack.pop() {
-                let start = graph.edge_start(edge_to_check);
-                let dist = dist + graph.edge_length(edge_to_check);
-                if !graph.check_unique_outgoing_edge(start) || dist > max_dist_to_tip {
-                    continue;
+    fn prepare_tip_map(graph: &GapGraph, max_dist_to_tip: usize, threads: usize) -> TipMap {
+        let _trace = scope("GapCloser::PrepareTipMap", "");
+        prepare_edges(
+            graph,
+            threads,
+            |out_tips, edge| {
+                if !graph.is_dead_end(graph.edge_end(edge)) {
+                    return;
                 }
-                for incoming in graph.incoming_edges(start) {
-                    out_tips.entry(incoming).or_insert(edge);
-                    stack.push((incoming, dist));
+                record_tip(out_tips, edge, edge);
+                let mut stack = vec![(edge, 0)];
+                while let Some((edge_to_check, dist)) = stack.pop() {
+                    let start = graph.edge_start(edge_to_check);
+                    let dist = dist + graph.edge_length(edge_to_check);
+                    if !graph.check_unique_outgoing_edge(start) || dist > max_dist_to_tip {
+                        continue;
+                    }
+                    for incoming in graph.incoming_edges(start) {
+                        record_tip(out_tips, incoming, edge);
+                        stack.push((incoming, dist));
+                    }
                 }
-            }
-        }
-        out_tips
+            },
+            |out_tips, local| {
+                for (edge, tip) in local {
+                    record_tip(out_tips, edge, tip);
+                }
+            },
+        )
     }
 
     fn into_index(self) -> PairedInfoIndex {
@@ -480,47 +540,60 @@ impl<'g> GapCloser<'g> {
         false
     }
 
-    fn collect_candidates(&self) -> BTreeMap<EdgeId, Vec<EdgeId>> {
-        let mut candidates = BTreeMap::new();
-        for first in self.graph.edges() {
-            if !self.graph.is_dead_end(self.graph.edge_end(first)) {
-                continue;
-            }
-            let mut selected = Vec::new();
-            for (second, points) in self.tips_paired_index.get_edge(self.graph, first) {
-                if first == second
-                    || !self.graph.contains_edge(second)
-                    || !self.graph.is_dead_start(self.graph.edge_start(second))
-                {
-                    continue;
+    fn collect_candidates(&self, threads: usize) -> BTreeMap<EdgeId, Vec<EdgeId>> {
+        let _trace = scope("GapCloser::CollectCandidates", "");
+        let graph: &GapGraph = &*self.graph;
+        let index = &*self.tips_paired_index;
+        let weight_threshold = self.weight_threshold;
+        prepare_edges(
+            graph,
+            threads,
+            move |candidates: &mut BTreeMap<_, _>, first| {
+                if !graph.is_dead_end(graph.edge_end(first)) {
+                    return;
                 }
-                for point in points {
-                    let weight = f32::from(point.weight);
-                    if !xmath::ls(weight, self.weight_threshold) {
-                        selected.push((second, weight));
+                let mut selected = Vec::new();
+                for (second, points) in index.get_edge(graph, first) {
+                    if first == second
+                        || !graph.contains_edge(second)
+                        || !graph.is_dead_start(graph.edge_start(second))
+                    {
+                        continue;
+                    }
+                    for point in points {
+                        let weight = f32::from(point.weight);
+                        if !xmath::ls(weight, weight_threshold) {
+                            selected.push((second, weight));
+                        }
                     }
                 }
-            }
-            if selected.is_empty() {
-                continue;
-            }
-            selected.sort_by(|(first_edge, first_weight), (second_edge, second_weight)| {
-                if xmath::eq(*first_weight, *second_weight) {
-                    first_edge.cmp(second_edge)
-                } else if xmath::gr(*first_weight, *second_weight) {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
+                if selected.is_empty() {
+                    return;
                 }
-            });
-            candidates.insert(first, selected.into_iter().map(|(edge, _)| edge).collect());
-        }
-        candidates
+                selected.sort_by(|(first_edge, first_weight), (second_edge, second_weight)| {
+                    if xmath::eq(*first_weight, *second_weight) {
+                        first_edge.cmp(second_edge)
+                    } else if xmath::gr(*first_weight, *second_weight) {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                });
+                candidates.insert(first, selected.into_iter().map(|(edge, _)| edge).collect());
+            },
+            |candidates, local| candidates.extend(local),
+        )
     }
 
     pub fn close_short_gaps(&mut self) -> GapClosingStats {
+        self.close_short_gaps_with_threads(1)
+    }
+
+    fn close_short_gaps_with_threads(&mut self, threads: usize) -> GapClosingStats {
+        let candidates = self.collect_candidates(threads);
+        let _trace = scope("GapCloser::CloseShortGaps", "");
         let mut stats = GapClosingStats::default();
-        for (first, candidates) in self.collect_candidates() {
+        for (first, candidates) in candidates {
             for second in candidates {
                 if !self.graph.contains_edge(first)
                     || !self.graph.contains_edge(second)
@@ -590,8 +663,11 @@ impl GapClosingBase {
         }
         let threads = launch.max_threads;
         let pack = context.graph_pack();
-        let out_tips =
-            GapCloserPairedIndexFiller::prepare_tip_map(&pack.graph, config.max_dist_to_tip);
+        let out_tips = GapCloserPairedIndexFiller::prepare_tip_map(
+            &pack.graph,
+            config.max_dist_to_tip,
+            threads,
+        );
         if out_tips.is_empty() {
             return Ok(());
         }
@@ -604,7 +680,10 @@ impl GapClosingBase {
             }
         }
         let index = EdgeIndex::with_threads(pack.workdir(), threads);
-        prepare_mapping(map_lib, index.refill_edges(&pack.graph, &edges))?;
+        {
+            let _trace = scope("GapCloser::RefillTipIndex", "");
+            prepare_mapping(map_lib, index.refill_edges(&pack.graph, &edges))?;
+        }
         let mut handler = Some(index.attach(&mut context.graph_pack_mut().graph));
 
         let result = (|| {
@@ -627,9 +706,11 @@ impl GapClosingBase {
                         GapCloserPairedIndexFiller::prepare_tip_map(
                             &pack.graph,
                             config.max_dist_to_tip,
+                            threads,
                         )
                     });
                     let filler = GapCloserPairedIndexFiller::new(&pack.graph, tips);
+                    let _trace = scope("GapCloser::MapLibrary", "");
                     process_library(&filler, &mapper, &mut streams, threads)?;
                     filler.into_index()
                 };
@@ -639,7 +720,8 @@ impl GapClosingBase {
                     index.clear();
                 }
                 graph.core_mut().clear_state();
-                GapCloser::new(graph, &mut paired_index, config, 0)?.close_short_gaps();
+                GapCloser::new(graph, &mut paired_index, config, 0)?
+                    .close_short_gaps_with_threads(threads);
             }
             Ok(())
         })();

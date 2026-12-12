@@ -13,7 +13,7 @@ use crate::common::sequence::sequence::Sequence;
 use crate::common::sequence::sequence_tools::merge_overlapping_sequences;
 
 use super::mapping_path::Path;
-use super::path_processor::{PathStorageCallback, process_paths};
+use super::path_processor::{PathProcessor, PathStorageCallback, process_paths};
 
 type CoreGraph = GraphCore<DeBruijnDataMaster>;
 
@@ -80,6 +80,22 @@ pub fn get_all_paths_between_edges(
         usize::MAX,
     );
     callback.paths().to_vec()
+}
+
+pub(crate) fn has_path_between_edges(
+    graph: &CoreGraph,
+    first: EdgeId,
+    second: EdgeId,
+    min_distance: usize,
+    max_distance: usize,
+) -> bool {
+    PathProcessor::new(
+        graph,
+        graph.edge_end(first),
+        max_distance,
+        PathProcessor::MAX_DIJKSTRA_VERTICES,
+    )
+    .has_path(graph.edge_start(second), min_distance, max_distance)
 }
 
 pub fn get_all_paths_quantity(

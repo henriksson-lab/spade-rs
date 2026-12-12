@@ -19,6 +19,10 @@ use crate::common::sequence::{
 
 pub type RawKmerIterator<K> = MmappedFileRecordArrayIterator<<K as HashKmer>::Word>;
 
+// These windows are eagerly copied, so keep each stream's resident buffer
+// small when a splitter opens every bucket before consuming any of them.
+const OWNED_KMER_BLOCK_SIZE: usize = 1024 * 1024;
+
 pub trait RawKmerWord: RawKmer {
     fn word_count(k: usize) -> usize;
 }
@@ -39,6 +43,7 @@ fn bounds<K: RawKmerWord>(
     path: &Path,
     k: usize,
     amount: usize,
+    block_size: usize,
 ) -> io::Result<(usize, usize, Vec<(u64, usize)>)> {
     if amount == 0 {
         return Err(io::Error::new(
@@ -53,7 +58,7 @@ fn bounds<K: RawKmerWord>(
         .filter(|&value| value != 0)
         .ok_or_else(|| io::Error::other("invalid k-mer stream alignment"))?;
     let length = usize::try_from(fs::metadata(path)?.len()).map_err(io::Error::other)?;
-    let block = round_up(length.min(DEFAULT_BLOCK_SIZE), alignment);
+    let block = round_up(length.min(block_size), alignment);
     if amount == 1 {
         return Ok((words, block, vec![(0, length)]));
     }
@@ -91,7 +96,7 @@ pub unsafe fn make_raw_kmer_iterators<K: RawKmerWord>(
     k: usize,
     amount: usize,
 ) -> io::Result<Vec<RawKmerIterator<K>>> {
-    let (words, block, ranges) = bounds::<K>(path, k, amount)?;
+    let (words, block, ranges) = bounds::<K>(path, k, amount, DEFAULT_BLOCK_SIZE)?;
     ranges
         .into_iter()
         .map(|(offset, length)| {
@@ -123,7 +128,7 @@ pub fn read_owned_kmer_iterators_partition<K: RawKmerWord>(
             "invalid k-mer reader partition",
         ));
     }
-    let (words, block, ranges) = bounds::<K>(path, k, amount)?;
+    let (words, block, ranges) = bounds::<K>(path, k, amount, OWNED_KMER_BLOCK_SIZE)?;
     ranges
         .into_iter()
         .skip(partition)
