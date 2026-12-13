@@ -385,10 +385,14 @@ impl Sequence {
 
     pub fn str(&self) -> String {
         let mut res = String::with_capacity(self.size());
-        for i in 0..self.size() {
-            res.push(char::from(nucl2(self.get(i))));
-        }
+        self.append_ascii_to(&mut res);
         res
+    }
+
+    pub(crate) fn append_ascii_to(&self, out: &mut String) {
+        for i in 0..self.size() {
+            out.push(char::from(nucl2(self.get(i))));
+        }
     }
 
     pub fn err(&self) -> String {

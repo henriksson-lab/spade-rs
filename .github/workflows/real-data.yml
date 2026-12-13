@@ -28,7 +28,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
-          sudo apt-get install -y cmake zlib1g-dev
+          sudo apt-get install -y zlib1g-dev
 
       - name: Fetch and verify bounded read fixtures
         if: steps.reads.outputs.cache-hit != 'true'

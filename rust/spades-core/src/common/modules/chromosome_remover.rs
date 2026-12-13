@@ -1,5 +1,7 @@
 // All rights reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::File,

@@ -3,16 +3,24 @@
 // All Rights Reserved. See upstream LICENSE for details.
 
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
-    io,
-    marker::PhantomData,
-    mem::MaybeUninit,
+    ffi::{CStr, CString, c_int},
+    fs::File,
+    io::{self, BufWriter, Write},
     path::Path,
-    ptr::{self, NonNull},
-    sync::Mutex,
 };
 
-use super::hmmfile::{Hmm, check_status, handle, initialize};
+use hmmer_pure_rs::{
+    bg::Bg,
+    hmm::{CUTOFF_UNSET, P7_GA1, P7_GA2, P7_NC1, P7_NC2, P7_TC1, P7_TC2},
+    pipeline::{BitCutoff, Pipeline, ZSetBy},
+    profile::{Profile, SearchMode},
+    report,
+    simd::oprofile::OProfile,
+    tophits::{Hit as HmmHit, P7_IS_INCLUDED, P7_IS_NEW, P7_IS_REPORTED, TopHits},
+    util::simd_env,
+};
+
+use super::hmmfile::{Hmm, digitize, failure, initialize};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -65,19 +73,6 @@ impl Default for HmmerConfig {
 }
 
 #[repr(C)]
-struct NativeHit {
-    name: *const c_char,
-    reported: c_int,
-    included: c_int,
-    domains: usize,
-    accession: *const c_char,
-    description: *const c_char,
-    score: f32,
-    ln_p: f64,
-    flags: u32,
-}
-
-#[repr(C)]
 pub struct Domain {
     seq_from: i64,
     seq_to: i64,
@@ -102,41 +97,16 @@ pub enum HmmerTableFormat {
     Xfam,
 }
 
-unsafe extern "C" {
-    fn spades_hmm_matcher_new(
-        model: *const c_void,
-        config: *const HmmerConfig,
-        output: *mut *mut c_void,
-    ) -> c_int;
-    fn spades_hmm_matcher_drop(matcher: *mut c_void);
-    fn spades_hmm_match(
-        matcher: *mut c_void,
-        name: *const c_char,
-        data: *const c_char,
-        description: *const c_char,
-    ) -> c_int;
-    fn spades_hmm_reset_hits(matcher: *mut c_void) -> c_int;
-    fn spades_hmm_summarize(matcher: *mut c_void) -> c_int;
-    fn spades_hmm_write_tabular(
-        matcher: *mut c_void,
-        model: *const c_void,
-        filename: *const c_char,
-        format: c_int,
-    ) -> c_int;
-    fn spades_hmm_write_debug_stdout(matcher: *mut c_void) -> c_int;
-    fn spades_hmm_hit_count(matcher: *const c_void) -> usize;
-    fn spades_hmm_hit_at(matcher: *const c_void, index: usize, output: *mut NativeHit);
-    fn spades_hmm_domain_at(
-        matcher: *const c_void,
-        hit_index: usize,
-        domain_index: usize,
-        output: *mut Domain,
-    );
-}
-
 pub struct HmmMatcher<'m> {
-    ptr: NonNull<c_void>,
     model: &'m Hmm,
+    profile: Profile,
+    optimized: OProfile,
+    background: Bg,
+    pipeline: Pipeline,
+    hits: TopHits,
+    show_accessions: bool,
+    show_alignments: bool,
+    residues: u64,
 }
 
 impl<'m> HmmMatcher<'m> {
@@ -146,13 +116,28 @@ impl<'m> HmmMatcher<'m> {
     }
 
     pub(crate) fn new_for_pathracer(model: &'m Hmm, config: &HmmerConfig) -> io::Result<Self> {
-        let mut matcher = ptr::null_mut();
-        // SAFETY: Model and config are live during construction. The returned
-        // matcher borrows the model's alphabet for the lifetime of Self.
-        let status = unsafe { spades_hmm_matcher_new(model.as_ptr(), config, &mut matcher) };
+        let mut background = Bg::new(&model.alphabet);
+        let profile = Profile::from_hmm(&model.model, &background, 100, SearchMode::LocalMultihit)
+            .map_err(|error| failure(error, "configuring model matcher"))?;
+        let optimized = OProfile::convert(&profile)
+            .map_err(|error| failure(error, "optimizing model matcher"))?;
+        let mut pipeline = Pipeline::new();
+        pipeline.disable_reseeding();
+        configure_thresholds(&mut pipeline, config, model);
+        pipeline.new_model(&profile);
+        if pipeline.do_biasfilter {
+            background.set_filter(model.length(), &model.model.compo[..model.alphabet_size()]);
+        }
         Ok(Self {
-            ptr: handle(status, matcher, "creating model matcher")?,
             model,
+            profile,
+            optimized,
+            background,
+            pipeline,
+            hits: TopHits::new(),
+            show_accessions: config.acc != 0,
+            show_alignments: config.noali == 0,
+            residues: 0,
         })
     }
 
@@ -162,11 +147,33 @@ impl<'m> HmmMatcher<'m> {
         sequence: &CStr,
         desc: Option<&CStr>,
     ) -> io::Result<()> {
-        let desc = desc.map_or(ptr::null(), CStr::as_ptr);
-        // SAFETY: The matcher is exclusively borrowed and all strings are NUL-terminated.
-        let status =
-            unsafe { spades_hmm_match(self.ptr.as_ptr(), name.as_ptr(), sequence.as_ptr(), desc) };
-        check_status(status, "matching sequence")
+        let sequence = digitize(name, sequence, desc, &self.model.alphabet)?;
+        self.residues += sequence.n as u64;
+        let targets = self.pipeline.n_targets + 1;
+        if self.pipeline.z_setby == ZSetBy::Ntargets {
+            self.pipeline.z = targets as f64;
+        }
+        self.background.set_length(sequence.n);
+        let result = simd_env::scoped(|| {
+            self.pipeline.run(
+                &mut self.profile,
+                &mut self.optimized,
+                &self.background,
+                &self.model.model,
+                &sequence,
+                &mut self.hits,
+            )
+        });
+        // Native p7_pli_NewSeq counts even empty targets and precedes scoring.
+        self.pipeline.n_targets = targets;
+        if result.map_err(|error| failure(error, "matching sequence"))? {
+            self.hits
+                .hits
+                .last_mut()
+                .expect("pipeline stored a hit")
+                .flags &= !P7_IS_NEW;
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) -> io::Result<()> {
@@ -174,123 +181,209 @@ impl<'m> HmmMatcher<'m> {
     }
 
     pub fn reset_top_hits(&mut self) -> io::Result<()> {
-        // SAFETY: Exclusive access prevents use of the hit list during reset.
-        check_status(
-            unsafe { spades_hmm_reset_hits(self.ptr.as_ptr()) },
-            "resetting model hits",
-        )
+        self.hits = TopHits::new();
+        Ok(())
     }
 
     pub fn summarize(&mut self) -> io::Result<()> {
-        // SAFETY: Exclusive access prevents use of the hit list during sort.
-        check_status(
-            unsafe { spades_hmm_summarize(self.ptr.as_ptr()) },
-            "summarizing model hits",
-        )
+        self.hits.sort_by_sortkey();
+        self.hits.threshold_sequence_search(&mut self.pipeline);
+        Ok(())
     }
 
     pub fn write_tabular(&mut self, path: &Path, format: HmmerTableFormat) -> io::Result<()> {
-        let filename = CString::new(path.as_os_str().as_encoded_bytes())?;
-        // SAFETY: The live matcher is exclusively borrowed, the model outlives it,
-        // and the filename is NUL terminated.
-        let status = unsafe {
-            spades_hmm_write_tabular(
-                self.ptr.as_ptr(),
-                self.model.as_ptr(),
-                filename.as_ptr(),
-                format as c_int,
-            )
-        };
-        check_status(status, &format!("writing HMMER table {}", path.display()))
+        let mut file = BufWriter::new(File::create(path)?);
+        let name = &self.model.model.name;
+        let accession = self.model.model.acc.as_deref();
+        let z = self.pipeline.z;
+        let domz = self.pipeline.domz;
+        match format {
+            HmmerTableFormat::Targets => {
+                report::write_tblout(&mut file, name, accession, &self.hits, z, true)
+            }
+            HmmerTableFormat::Domains => report::write_domtblout(
+                &mut file,
+                name,
+                accession,
+                self.model.length(),
+                &self.hits,
+                z,
+                domz,
+                true,
+            ),
+            HmmerTableFormat::Xfam => report::write_pfamtblout_with_pipeline(
+                &mut file,
+                name,
+                accession,
+                self.model.length(),
+                &self.hits,
+                &self.pipeline,
+                z,
+                domz,
+            ),
+        }?;
+        file.flush()
     }
 
     pub fn write_debug_stdout(&mut self) -> io::Result<()> {
-        static STDOUT: Mutex<()> = Mutex::new(());
-        let _guard = STDOUT.lock().unwrap_or_else(|error| error.into_inner());
-        // SAFETY: The matcher is exclusively borrowed.
-        let status = unsafe { spades_hmm_write_debug_stdout(self.ptr.as_ptr()) };
-        check_status(status, "writing HMMER debug report")
+        let mut stdout = io::stdout().lock();
+        let model = &self.model.model;
+        report::write_standard_stdout_tables(
+            &mut stdout,
+            &self.hits,
+            &model.name,
+            model.acc.as_deref().unwrap_or(""),
+            model.m,
+            model.cs.as_deref(),
+            self.pipeline.z,
+            self.pipeline.domz,
+            120,
+            self.show_accessions,
+            !self.show_alignments,
+            false,
+        )?;
+        report::write_search_pipeline_statistics(
+            &mut stdout,
+            &self.pipeline,
+            model.m,
+            self.residues,
+        )?;
+        stdout.flush()
     }
 
     pub fn hits(&self) -> impl ExactSizeIterator<Item = Hit<'_>> {
-        // SAFETY: The matcher is live and immutable while the iterator is borrowed.
-        let count = unsafe { spades_hmm_hit_count(self.ptr.as_ptr()) };
-        (0..count).map(|index| {
-            let mut native = MaybeUninit::uninit();
-            // SAFETY: This index is in bounds, and the output is completely initialized.
-            unsafe { spades_hmm_hit_at(self.ptr.as_ptr(), index, native.as_mut_ptr()) };
-            Hit {
-                matcher: self.ptr,
-                index,
-                // SAFETY: The native method initialized the complete record.
-                raw: unsafe { native.assume_init() },
-                borrowed: PhantomData,
-            }
+        self.hits.hits.iter().map(|raw| Hit {
+            raw,
+            model_len: self.model.length() as c_int,
+            name: CString::new(raw.name.as_bytes()).expect("sequence name is a C string"),
+            accession: CString::new(raw.acc.as_bytes()).expect("sequence accession is a C string"),
+            description: CString::new(raw.desc.as_bytes())
+                .expect("sequence description is a C string"),
         })
     }
 }
 
-impl Drop for HmmMatcher<'_> {
-    fn drop(&mut self) {
-        // SAFETY: The matcher is owned by self.
-        unsafe { spades_hmm_matcher_drop(self.ptr.as_ptr()) };
+fn configure_thresholds(pipeline: &mut Pipeline, config: &HmmerConfig, model: &Hmm) {
+    pipeline.e_value_threshold = config.e;
+    pipeline.dom_e_value_threshold = config.dom_e;
+    pipeline.inc_e = config.inc_e;
+    pipeline.inc_dome = config.incdom_e;
+    pipeline.t = (config.t > 0.0).then_some(config.t);
+    pipeline.dom_t = (config.dom_t > 0.0).then_some(config.dom_t);
+    pipeline.inc_t = (config.inc_t > 0.0).then_some(config.inc_t);
+    pipeline.inc_dom_t = (config.incdom_t > 0.0).then_some(config.incdom_t);
+    pipeline.by_e = config.t <= 0.0;
+    pipeline.dom_by_e = config.dom_t <= 0.0;
+    pipeline.inc_by_e = config.inc_t <= 0.0;
+    pipeline.incdom_by_e = config.incdom_t <= 0.0;
+    let cutoff = if config.cut_tc != 0 {
+        Some((BitCutoff::TC, P7_TC1, P7_TC2))
+    } else if config.cut_nc != 0 {
+        Some((BitCutoff::NC, P7_NC1, P7_NC2))
+    } else if config.cut_ga != 0 {
+        Some((BitCutoff::GA, P7_GA1, P7_GA2))
+    } else {
+        None
+    };
+    if let Some((kind, target, domain)) = cutoff {
+        pipeline.use_bit_cutoffs = kind;
+        let cutoffs = &model.model.cutoff;
+        // The native bridge keeps the initial zero thresholds when a
+        // sequence-built model lacks the requested annotation.
+        let (target, domain) = if cutoffs[target] == CUTOFF_UNSET {
+            (0.0, 0.0)
+        } else {
+            (f64::from(cutoffs[target]), f64::from(cutoffs[domain]))
+        };
+        pipeline.t = Some(target);
+        pipeline.inc_t = Some(target);
+        pipeline.dom_t = Some(domain);
+        pipeline.inc_dom_t = Some(domain);
+        pipeline.by_e = false;
+        pipeline.dom_by_e = false;
+        pipeline.inc_by_e = false;
+        pipeline.incdom_by_e = false;
+    }
+    if config.z > 0 {
+        pipeline.z = config.z as f64;
+        pipeline.domz = config.z as f64;
+        pipeline.z_setby = ZSetBy::Option;
+        pipeline.domz_setby = ZSetBy::Option;
+    }
+    let filter_threshold = |f| if 1.0 < f { 1.0 } else { f };
+    pipeline.f1 = filter_threshold(config.f1);
+    pipeline.f2 = filter_threshold(config.f2);
+    // The pinned bridge assigns F3 from F2.
+    pipeline.f3 = pipeline.f2;
+    if config.max != 0 {
+        pipeline.do_max = true;
+        pipeline.do_biasfilter = false;
+        pipeline.f1 = 1.0;
+        pipeline.f2 = 1.0;
+        pipeline.f3 = 1.0;
     }
 }
 
 pub struct Hit<'a> {
-    matcher: NonNull<c_void>,
-    index: usize,
-    raw: NativeHit,
-    borrowed: PhantomData<&'a HmmMatcher<'a>>,
+    raw: &'a HmmHit,
+    model_len: c_int,
+    name: CString,
+    accession: CString,
+    description: CString,
 }
 
 impl Hit<'_> {
     pub fn name(&self) -> &CStr {
-        // SAFETY: The name is a NUL-terminated string stored in the borrowed hit list.
-        unsafe { CStr::from_ptr(self.raw.name) }
+        &self.name
     }
 
     pub fn acc(&self) -> Option<&CStr> {
-        // SAFETY: A present accession is a NUL-terminated string stored in the borrowed hit list.
-        (!self.raw.accession.is_null()).then(|| unsafe { CStr::from_ptr(self.raw.accession) })
+        (!self.accession.is_empty()).then_some(self.accession.as_c_str())
     }
 
     pub fn desc(&self) -> Option<&CStr> {
-        // SAFETY: A present description is a NUL-terminated string stored in the borrowed hit list.
-        (!self.raw.description.is_null()).then(|| unsafe { CStr::from_ptr(self.raw.description) })
+        (!self.description.is_empty()).then_some(self.description.as_c_str())
     }
 
     pub fn score(&self) -> f32 {
         self.raw.score
     }
     pub fn ln_p(&self) -> f64 {
-        self.raw.ln_p
+        self.raw.lnp
     }
     pub fn ndom(&self) -> usize {
-        self.raw.domains
+        self.raw.dcl.len()
     }
     pub fn flags(&self) -> u32 {
-        self.raw.flags
+        // The Rust dependency assigns these two bits in the opposite order.
+        (self.raw.flags & !(P7_IS_INCLUDED | P7_IS_REPORTED))
+            | u32::from(self.included())
+            | (u32::from(self.reported()) << 1)
     }
     pub fn reported(&self) -> bool {
-        self.raw.reported != 0
+        self.raw.flags & P7_IS_REPORTED != 0
     }
     pub fn included(&self) -> bool {
-        self.raw.included != 0
+        self.raw.flags & P7_IS_INCLUDED != 0
     }
 
     pub fn domains(&self) -> impl ExactSizeIterator<Item = Domain> + '_ {
-        (0..self.raw.domains).map(|domain_index| {
-            let mut native = MaybeUninit::uninit();
-            // SAFETY: Both indices are in bounds of the borrowed hit list.
-            unsafe {
-                spades_hmm_domain_at(
-                    self.matcher.as_ptr(),
-                    self.index,
-                    domain_index,
-                    native.as_mut_ptr(),
-                );
-                native.assume_init()
+        self.raw.dcl.iter().map(|raw| {
+            let alignment = raw.ad.as_ref().expect("matcher retains domain alignments");
+            Domain {
+                seq_from: alignment.sqfrom as i64,
+                seq_to: alignment.sqto as i64,
+                hmm_from: alignment.hmmfrom as c_int,
+                hmm_to: alignment.hmmto as c_int,
+                reported: c_int::from(raw.is_reported),
+                included: c_int::from(raw.is_included),
+                bitscore: raw.bitscore,
+                oasc: raw.oasc,
+                ln_p: raw.lnp,
+                env_from: raw.ienv,
+                env_to: raw.jenv,
+                target_len: self.raw.n as i64,
+                model_len: self.model_len,
             }
         })
     }

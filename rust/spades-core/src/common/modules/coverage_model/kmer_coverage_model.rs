@@ -3,9 +3,12 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
-use std::ffi::{c_int, c_uint, c_void};
 use std::io;
-use std::ptr::NonNull;
+
+use spades_coverage_math::{
+    boost_math::{skew_normal_pdf, zeta},
+    nlopt::{NelderMead, OptimizeError, nldrmd_minimize},
+};
 
 use crate::common::math::smooth::{SmoothEndRule, smooth_3rs3r};
 use crate::common::math::xmath::round;
@@ -13,36 +16,15 @@ use crate::common::math::xmath::round;
 const MAX_COPY: usize = 10;
 const EM_DIMENSION: usize = 6;
 const ERROR_PROBABILITY_TOLERANCE: f64 = 1e-8;
-const NLOPT_ROUNDOFF_LIMITED: c_int = -4;
-
-type Objective = unsafe extern "C" fn(c_uint, *const f64, *mut f64, *mut c_void) -> f64;
-
-unsafe extern "C" {
-    fn spades_boost_zeta(exponent: f64) -> f64;
-    fn spades_boost_skew_normal_pdf(value: f64, location: f64, scale: f64, shape: f64) -> f64;
-    fn spades_nlopt_create_nelder_mead(dimension: c_uint) -> *mut c_void;
-    fn nlopt_destroy(optimizer: *mut c_void);
-    fn nlopt_set_max_objective(
-        optimizer: *mut c_void,
-        objective: Objective,
-        data: *mut c_void,
-    ) -> c_int;
-    fn nlopt_set_maxeval(optimizer: *mut c_void, max_eval: c_int) -> c_int;
-    fn nlopt_set_xtol_rel(optimizer: *mut c_void, relative_tolerance: f64) -> c_int;
-    fn nlopt_set_ftol_rel(optimizer: *mut c_void, relative_tolerance: f64) -> c_int;
-    fn nlopt_optimize(optimizer: *mut c_void, point: *mut f64, result: *mut f64) -> c_int;
-    fn nlopt_force_stop(optimizer: *mut c_void) -> c_int;
-}
-
-struct Optimizer(NonNull<c_void>);
+struct Optimizer(NelderMead<EM_DIMENSION>);
 
 impl Optimizer {
-    fn new() -> io::Result<Self> {
-        // SAFETY: Fixed dimension matches the objective and point array.
-        let pointer = unsafe { spades_nlopt_create_nelder_mead(EM_DIMENSION as c_uint) };
-        NonNull::new(pointer)
-            .map(Self)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+    fn new() -> Self {
+        Self(NelderMead {
+            xtol_rel: 1e-8,
+            ftol_rel: 1e-8,
+            ..NelderMead::default()
+        })
     }
 
     fn maximize(
@@ -50,55 +32,16 @@ impl Optimizer {
         point: &mut [f64; EM_DIMENSION],
         coverage: &[usize],
         posterior: &[f64],
-        max_eval: Option<c_int>,
+        max_eval: Option<i32>,
     ) -> io::Result<()> {
-        let optimizer = self.0.as_ptr();
-        let mut data = CovModelLogLikeEmData {
-            coverage,
-            posterior,
-            optimizer,
-            invalid_distribution: false,
-        };
-        let mut value = 0.0;
-        // SAFETY: NLopt borrows the point and the objective data synchronously.
-        // The data remains live during optimization and the optimizer does not
-        // access it after this call. Both arrays have their declared sizes.
-        let status = unsafe {
-            check_nlopt(nlopt_set_max_objective(
-                optimizer,
-                cov_model_log_like_em_callback,
-                (&raw mut data).cast(),
-            ))?;
-            if let Some(max_eval) = max_eval {
-                check_nlopt(nlopt_set_maxeval(optimizer, max_eval))?;
-            }
-            check_nlopt(nlopt_set_xtol_rel(optimizer, 1e-8))?;
-            check_nlopt(nlopt_set_ftol_rel(optimizer, 1e-8))?;
-            nlopt_optimize(optimizer, point.as_mut_ptr(), &mut value)
-        };
-        if data.invalid_distribution {
-            return Err(invalid_distribution());
-        }
-        if status != NLOPT_ROUNDOFF_LIMITED {
-            check_nlopt(status)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Optimizer {
-    fn drop(&mut self) {
-        // SAFETY: Each successful create call has one owner.
-        unsafe { nlopt_destroy(self.0.as_ptr()) };
-    }
-}
-
-fn check_nlopt(status: c_int) -> io::Result<()> {
-    if status < 0 {
-        Err(io::Error::other(format!(
-            "NLopt coverage model error ({status})"
-        )))
-    } else {
+        self.0.maxeval = max_eval.unwrap_or(0).max(0) as usize;
+        nldrmd_minimize(point, &self.0, |x| {
+            cov_model_log_like_em_callback(x, coverage, posterior).map(|value| -value)
+        })
+        .map_err(|error| match error {
+            OptimizeError::Objective(error) => error,
+            _ => io::Error::other(error),
+        })?;
         Ok(())
     }
 }
@@ -107,42 +50,81 @@ fn invalid_distribution() -> io::Error {
     io::Error::other("could not evaluate the coverage model distribution")
 }
 
-fn dzeta(x: f64, p: f64) -> Option<f64> {
-    // SAFETY: The bridge catches Boost exceptions and returns NaN on failure.
-    let zeta = unsafe { spades_boost_zeta(p + 1.0) };
-    (!zeta.is_nan()).then(|| x.powf(-p - 1.0) / zeta)
-}
-
-fn perr(i: usize, scale: f64, shape: f64) -> f64 {
-    (1.0 + shape * (i - 1) as f64 / scale).powf(-1.0 / shape)
-        - (1.0 + shape * i as f64 / scale).powf(-1.0 / shape)
-}
-
-fn pgood(
-    i: usize,
-    zp: f64,
-    mean: f64,
-    sd: f64,
+struct ErrorCoverage {
+    scale: f64,
     shape: f64,
-    mix_probs: Option<&[f64; MAX_COPY]>,
-) -> Option<f64> {
-    let mut result = 0.0;
-    for copy in 0..MAX_COPY {
-        let count = (copy + 1) as f64;
-        let probability = match mix_probs {
-            Some(mix_probs) => mix_probs[copy],
-            None => dzeta(count, zp)?,
+    exponent: f64,
+    previous_boundary: Option<(usize, f64)>,
+}
+
+impl ErrorCoverage {
+    fn new(scale: f64, shape: f64) -> Self {
+        Self {
+            scale,
+            shape,
+            exponent: -1.0 / shape,
+            previous_boundary: None,
+        }
+    }
+
+    fn boundary(&self, index: usize) -> f64 {
+        (1.0 + self.shape * index as f64 / self.scale).powf(self.exponent)
+    }
+
+    fn perr(&mut self, i: usize) -> f64 {
+        // The previous upper boundary is the new lower boundary only
+        // for adjacent bins. The EM objective skips zero-count bins.
+        let lower = match self.previous_boundary {
+            Some((index, boundary)) if index == i - 1 => boundary,
+            _ => self.boundary(i - 1),
         };
-        // SAFETY: The bridge catches Boost exceptions and returns NaN on failure.
-        let density = unsafe {
-            spades_boost_skew_normal_pdf(i as f64, count * mean, sd * count.sqrt(), shape)
-        };
-        if density.is_nan() {
+        let upper = self.boundary(i);
+        self.previous_boundary = Some((i, upper));
+        lower - upper
+    }
+}
+
+struct CoverageComponent {
+    probability: f64,
+    location: f64,
+    scale: f64,
+}
+
+struct GoodCoverage {
+    components: [CoverageComponent; MAX_COPY],
+    shape: f64,
+}
+
+impl GoodCoverage {
+    fn new(zp: f64, mean: f64, sd: f64, shape: f64) -> Option<Self> {
+        let normalization = zeta(zp + 1.0);
+        if normalization.is_nan() {
             return None;
         }
-        result += probability * density;
+        let exponent = -zp - 1.0;
+        let components = std::array::from_fn(|copy| {
+            let count = (copy + 1) as f64;
+            CoverageComponent {
+                probability: count.powf(exponent) / normalization,
+                location: count * mean,
+                scale: sd * count.sqrt(),
+            }
+        });
+        Some(Self { components, shape })
     }
-    Some(result)
+
+    fn pgood(&self, i: usize) -> Option<f64> {
+        let mut result = 0.0;
+        for component in &self.components {
+            let density =
+                skew_normal_pdf(i as f64, component.location, component.scale, self.shape);
+            if density.is_nan() {
+                return None;
+            }
+            result += component.probability * density;
+        }
+        Some(result)
+    }
 }
 
 // Kept with the source model, which fits through the EM objective below.
@@ -176,11 +158,15 @@ impl<'a> CovModelLogLike<'a> {
         }
 
         let mut kmer_probs = vec![0.0; self.cov.len()];
+        let mut errors = ErrorCoverage::new(scale, shape);
         for (i, probability) in kmer_probs.iter_mut().enumerate() {
-            *probability += p * perr(i + 1, scale, shape);
+            *probability += p * errors.perr(i + 1);
         }
-        for (i, probability) in kmer_probs.iter_mut().enumerate() {
-            *probability += (1.0 - p) * pgood(i + 1, zp, mean, sd, shape2, None)?;
+        if !kmer_probs.is_empty() {
+            let good = GoodCoverage::new(zp, mean, sd, shape2)?;
+            for (i, probability) in kmer_probs.iter_mut().enumerate() {
+                *probability += (1.0 - p) * good.pgood(i + 1)?;
+            }
         }
 
         let mut result = 0.0;
@@ -191,39 +177,12 @@ impl<'a> CovModelLogLike<'a> {
     }
 }
 
-struct CovModelLogLikeEmData<'a> {
-    coverage: &'a [usize],
-    posterior: &'a [f64],
-    optimizer: *mut c_void,
-    invalid_distribution: bool,
-}
-
-unsafe extern "C" fn cov_model_log_like_em_callback(
-    n: c_uint,
-    x: *const f64,
-    _gradient: *mut f64,
-    data: *mut c_void,
-) -> f64 {
-    if n as usize != EM_DIMENSION {
-        return f64::NEG_INFINITY;
-    }
-
-    // SAFETY: Nelder-Mead supplies the declared array and the same user data
-    // pointer passed to nlopt_set_max_objective. It calls this synchronously.
-    let (x, data) = unsafe {
-        (
-            &*x.cast::<[f64; EM_DIMENSION]>(),
-            &mut *data.cast::<CovModelLogLikeEmData<'_>>(),
-        )
-    };
-    if let Some(value) = cov_model_log_like_em(x, data.coverage, data.posterior) {
-        return value;
-    }
-    data.invalid_distribution = true;
-    // SAFETY: The same live optimizer is invoking the objective. NLopt
-    // supports requesting a force stop from within an objective callback.
-    unsafe { nlopt_force_stop(data.optimizer) };
-    f64::INFINITY
+fn cov_model_log_like_em_callback(
+    x: &[f64; EM_DIMENSION],
+    coverage: &[usize],
+    posterior: &[f64],
+) -> io::Result<f64> {
+    cov_model_log_like_em(x, coverage, posterior).ok_or_else(invalid_distribution)
 }
 
 fn cov_model_log_like_em(x: &[f64; EM_DIMENSION], cov: &[usize], posterior: &[f64]) -> Option<f64> {
@@ -239,22 +198,20 @@ fn cov_model_log_like_em(x: &[f64; EM_DIMENSION], cov: &[usize], posterior: &[f6
     }
 
     let mut kmer_probs = vec![0.0; cov.len()];
+    let mut errors = ErrorCoverage::new(scale, shape);
     for (i, probability) in kmer_probs.iter_mut().enumerate() {
         if cov[i] == 0 {
             continue;
         }
-        *probability += posterior[i] * perr(i + 1, scale, shape).ln();
+        *probability += posterior[i] * errors.perr(i + 1).ln();
     }
 
-    let mut mix_probs = [0.0; MAX_COPY];
-    for (copy, probability) in mix_probs.iter_mut().enumerate() {
-        *probability = dzeta((copy + 1) as f64, zp)?;
-    }
+    let good = GoodCoverage::new(zp, mean, sd, shape2)?;
     for (i, probability) in kmer_probs.iter_mut().enumerate() {
         if cov[i] == 0 {
             continue;
         }
-        let mut value = pgood(i + 1, zp, mean, sd, shape2, Some(&mix_probs))?.ln();
+        let mut value = good.pgood(i + 1)?.ln();
         if !value.is_finite() {
             value = -1000.0;
         }
@@ -270,11 +227,16 @@ fn cov_model_log_like_em(x: &[f64; EM_DIMENSION], cov: &[usize], posterior: &[f6
 
 fn e_step(x: &[f64; EM_DIMENSION], p: f64, count: usize) -> io::Result<Vec<f64>> {
     let [zp, shape, mean, sd, scale, shape2] = *x;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let good = GoodCoverage::new(zp, mean, sd, shape2).ok_or_else(invalid_distribution)?;
+    let mut errors = ErrorCoverage::new(scale, shape);
     let mut posterior = Vec::with_capacity(count);
     for i in 0..count {
-        let error = p * perr(i + 1, scale, shape);
-        let good = pgood(i + 1, zp, mean, sd, shape2, None).ok_or_else(invalid_distribution)?;
-        let value = error / (error + (1.0 - p) * good);
+        let error = p * errors.perr(i + 1);
+        let signal = good.pgood(i + 1).ok_or_else(invalid_distribution)?;
+        let value = error / (error + (1.0 - p) * signal);
         posterior.push(if value.is_finite() { value } else { 1.0 });
     }
     Ok(posterior)
@@ -422,7 +384,7 @@ impl<'a> KmerCoverageModel<'a> {
         let mut x = [3.0, 3.0, self.max_cov as f64, cov_sd, 1.0, 0.0];
         let good_cov = &self.cov[..self.cov.len().min(5 * MAX_COPY * self.max_cov / 4)];
         let mut previous_error_probability = 2.0;
-        let mut iteration: c_int = 1;
+        let mut iteration: i32 = 1;
         while (previous_error_probability - error_probability).abs() > ERROR_PROBABILITY_TOLERANCE {
             let posterior = e_step(&x, error_probability, good_cov.len())?;
             previous_error_probability = error_probability;
@@ -434,9 +396,8 @@ impl<'a> KmerCoverageModel<'a> {
 
             let last_iteration = (previous_error_probability - error_probability).abs()
                 <= ERROR_PROBABILITY_TOLERANCE;
-            let max_evaluations =
-                (!last_iteration).then(|| (5 * EM_DIMENSION as c_int) * iteration);
-            Optimizer::new()?.maximize(&mut x, good_cov, &posterior, max_evaluations)?;
+            let max_evaluations = (!last_iteration).then(|| (5 * EM_DIMENSION as i32) * iteration);
+            Optimizer::new().maximize(&mut x, good_cov, &posterior, max_evaluations)?;
             iteration += 1;
         }
 

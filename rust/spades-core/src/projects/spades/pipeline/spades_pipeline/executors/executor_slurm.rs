@@ -200,9 +200,6 @@ impl<'a> Executor<'a> {
                 "ompi_profile_helper.sh".into(),
             ]);
         }
-        if execution.grid.valgrind.unwrap_or_default() {
-            words.extend(["valgrind".into(), "--track-origins=yes".into()]);
-        }
         words.extend(command.to_mpi_list());
         let command = shell_command(&words);
         if execution.grid.coredump.unwrap_or_default() {

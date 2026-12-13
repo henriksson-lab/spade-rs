@@ -9,6 +9,8 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::common::utils::logger::workflow::inherit;
+
 use super::read_stream::ReadStreamSource;
 
 pub struct ReadProcessor {
@@ -89,7 +91,7 @@ impl ReadProcessor {
             let mut workers = Vec::with_capacity(self.nthreads - 1);
             for _ in 1..self.nthreads {
                 let receiver = Arc::clone(&receiver);
-                workers.push(scope.spawn(move || {
+                workers.push(scope.spawn(inherit(move || {
                     let mut processed = 0;
                     while let Some(read) = receive(&receiver) {
                         processed += 1;
@@ -98,7 +100,7 @@ impl ReadProcessor {
                         }
                     }
                     processed
-                }));
+                })));
             }
             drop(receiver);
 
@@ -141,7 +143,7 @@ impl ReadProcessor {
             let operation = &operation;
             let nthreads = self.nthreads;
             let count = &mut self.read;
-            let feeder = scope.spawn(move || -> io::Result<()> {
+            let feeder = scope.spawn(inherit(move || -> io::Result<()> {
                 while !reader.eof() {
                     let mut read = T::default();
                     reader.read(&mut read)?;
@@ -151,12 +153,12 @@ impl ReadProcessor {
                     }
                 }
                 Ok(())
-            });
+            }));
             let mut workers = Vec::with_capacity(nthreads - 1);
             for _ in 1..nthreads {
                 let input_receiver = Arc::clone(&input_receiver);
                 let output_sender = output_sender.clone();
-                workers.push(scope.spawn(move || {
+                workers.push(scope.spawn(inherit(move || {
                     let mut processed = 0;
                     while let Some(read) = receive(&input_receiver) {
                         processed += 1;
@@ -167,7 +169,7 @@ impl ReadProcessor {
                         }
                     }
                     processed
-                }));
+                })));
             }
             drop(input_receiver);
             drop(output_sender);

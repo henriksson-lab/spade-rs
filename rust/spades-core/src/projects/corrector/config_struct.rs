@@ -27,9 +27,27 @@ pub struct CorrectorConfig {
     pub output_dir: PathBuf,
     pub max_nthreads: usize,
     pub strat: Strategy,
-    pub bwa: PathBuf,
-    pub bwa_subcommand: bool,
+    pub polishing_aligner: PolishingAligner,
     pub log_filename: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolishingAligner {
+    #[default]
+    Bwa,
+    BwaMem2,
+    Minibwa,
+}
+
+impl PolishingAligner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bwa => "bwa",
+            Self::BwaMem2 => "bwa-mem2",
+            Self::Minibwa => "minibwa",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -43,10 +61,12 @@ struct ConfigFile {
     #[serde(default = "one_thread")]
     max_nthreads: usize,
     strategy: Strategy,
-    #[serde(default = "current_directory")]
-    bwa: PathBuf,
+    #[serde(default)]
+    bwa: Option<PathBuf>,
     #[serde(default)]
     bwa_subcommand: bool,
+    #[serde(default)]
+    polishing_aligner: PolishingAligner,
     #[serde(default = "current_directory")]
     log_filename: PathBuf,
 }
@@ -70,14 +90,24 @@ impl CorrectorConfig {
             )
         })?;
         let available = std::thread::available_parallelism().map_or(1, usize::from);
+        if !file.bwa_subcommand
+            && file
+                .bwa
+                .as_deref()
+                .is_some_and(|path| path != Path::new("."))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "external BWA paths are unsupported; select a bundled polishing_aligner",
+            ));
+        }
         Ok(Self {
             dataset: DataSet::from_path(file.dataset)?,
             work_dir: file.work_dir,
             output_dir: file.output_dir,
             max_nthreads: file.max_nthreads.min(available),
             strat: file.strategy,
-            bwa: file.bwa,
-            bwa_subcommand: file.bwa_subcommand,
+            polishing_aligner: file.polishing_aligner,
             log_filename: file.log_filename,
         })
     }

@@ -68,9 +68,9 @@ Use `order` to surface likely callees and recursive groups. Confirm surprising e
 
 After cloning the port, initialize the upstream source submodule with `git submodule update --init spades`. The checked-in submodule revision provides the vendored code and bundled assets used by Cargo.
 
-GitHub Actions builds the release library and binaries on Linux, Apple Silicon macOS, Intel macOS, and 64-bit Windows. The Windows job uses the Rust GNU toolchain and MinGW. BWA loads indexes from disk on Windows. The matrix uses the default Cargo features.
+GitHub Actions builds the release library and binaries on Linux, Apple Silicon macOS, Intel macOS, and 64-bit Windows. The Windows job uses the Rust GNU toolchain and MinGW. The matrix enables the alternative polishing backends on all platforms and the SRA reader on Unix.
 
-Build the single `spades` executable from the workspace. The build uses the pinned `spades/` checkout for vendored native code and bundled assets. The release build was verified with Rust 1.98.1, and its locked dependencies require Rust 1.88 or later on Linux. Install a C and C++17 toolchain, CMake 3.18 or later with a build tool such as Make or Ninja, and zlib development headers. Cargo builds the vendored Edlib, BooPHF, GQF, NLopt, BWA, SSW, SPOA, HMMER, and Easel code and uses vendored Boost Math headers.
+Build the single `spades` executable from the workspace. The build uses the pinned `spades/` checkout for vendored native code and bundled assets. The release build was verified with Rust 1.98.1, and its locked dependencies require Rust 1.88 or later on Linux. Install a C toolchain and zlib development headers. Cargo builds the vendored BWA C code. The optional MPI feature also builds a C bridge.
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --release --locked --bin spades
@@ -79,7 +79,7 @@ install -m 755 rust/target/release/spades "$spades_prefix/bin/"
 install -m 644 spades/LICENSE spades/GPLv2.txt spades/VERSION "$spades_prefix/share/spades/"
 ```
 
-With the default Linux build, `spades` links the host C++ and zlib runtimes. Linux GNU builds that find GCC's OpenMP runtime also link `libgomp.so.1` for parallel BooPHF construction. Include these libraries in stripped-down runtime images.
+The default Linux build of `spades` links the system zlib runtime for BWA. Include zlib in stripped-down runtime images.
 
 Run the notice stager from the build checkout when preparing a binary package. It uses `jq`, the exact build's Rust toolchain, and the locked Cargo sources already cached by the build. It collects the upstream, vendored, Cargo, and static Rust library notices under `share/spades/licenses`. For a cross-build, pass the Cargo target as the second argument. The stager reports any missing source texts. [Supplemental notice provenance](rust/release-notices/SOURCES.md)
 
@@ -135,7 +135,7 @@ for launcher in spades metaspades plasmidspades rnaspades metaviralspades metapl
 done
 ```
 
-The staged binaries can run outside the checkout. The launcher extracts bundled test reads and needed mode assets into the output directory. Set `SPADES_RESOURCE_DIR` to use an installed HMM and sewage asset tree, `--custom-hmms` to supply model files directly, or `--configs-dir` to use alternate configuration templates. On Unix, optional `.sra` input uses a host NCBI VDB/NGS shared library that provides the NGS version-1 ABI. The reader opens local archives directly. FASTA, FASTQ, and BAM inputs require no NCBI runtime.
+The staged binaries can run outside the checkout. The launcher extracts bundled test reads and needed mode assets into the output directory. Set `SPADES_RESOURCE_DIR` to use an installed HMM and sewage asset tree, `--custom-hmms` to supply model files directly, or `--configs-dir` to use alternate configuration templates. On Unix, enable the `sra` Cargo feature to read local `.sra` archives using a host NCBI VDB/NGS shared library that provides the NGS version-1 ABI. The reader opens local archives directly. FASTA, FASTQ, and BAM inputs require no NCBI runtime.
 
 For a custom native build, set `SPADES_MIN_K` and `SPADES_MAX_K` in the Cargo build environment. The defaults are 1 inclusive and 128 exclusive. The bounds also set packed sequence capacity, so build the libraries and executable together. The public workflow keeps the original launcher's odd k range of 1 through 127. Use the positional `spades core` or `spades hpc` command with an INFO configuration for larger k values.
 
@@ -154,4 +154,4 @@ fn assemble(config_paths: &[PathBuf]) -> io::Result<()> {
 }
 ```
 
-For the full workflow, call `projects::spades::pipeline::spades::run` with typed `WorkflowOptions`, a `Runtime`, and a `Write` log sink. Set `Runtime::executable` to `None` to dispatch local stages in process. Supply the `spades` path in `Runtime::executable` to use its bundled BWA for mismatch correction. `Runtime::bwa` can override it with an external BWA executable. Exported and scheduled workflows need the launcher path to dispatch isolated stages. Relative option paths use the caller's working directory, and relative read paths inside a dataset YAML use that file's directory. The workflow sends its orchestration log to the supplied sink. Individual assembly and correction stages can also write diagnostics to standard output or standard error. The local workflow applies the configured process memory limit while running an assembly iteration and restores it afterwards.
+For the full workflow, call `projects::spades::pipeline::spades::run` with typed `WorkflowOptions`, a `Runtime`, and a `Write` log sink. Local stages and polishing backends dispatch in process. Exported and scheduled workflows use `Runtime::executable` to dispatch isolated stages. Relative option paths use the caller's working directory, and relative read paths inside a dataset YAML use that file's directory. The supplied sink receives orchestration and stage diagnostics. Local stage memory estimates use the configured budget without altering process-wide limits. Select a bundled polishing backend through `WorkflowOptions::correction`.

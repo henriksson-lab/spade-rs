@@ -1,0 +1,784 @@
+//! alimask — add/modify mask annotation on a Stockholm alignment.
+
+use std::io::{BufReader, Write};
+use std::path::PathBuf;
+
+use clap::{ArgAction, Parser};
+
+use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
+use hmmer_pure_rs::builder::{self, RelativeWeighting};
+use hmmer_pure_rs::mask::{self, ModelColumnOptions};
+use hmmer_pure_rs::msa;
+use hmmer_pure_rs::output::fmt_fixed3;
+use hmmer_pure_rs::Architecture;
+
+#[derive(Parser)]
+#[command(
+    name = "alimask",
+    about = "Add mask annotation to a Stockholm alignment"
+)]
+struct Args {
+    /// Input alignment file (Stockholm)
+    msafile: PathBuf,
+
+    /// Output alignment file
+    outfile: Option<PathBuf>,
+
+    /// Direct summary output to file, not stdout
+    #[arg(short = 'o')]
+    summary_out: Option<PathBuf>,
+
+    /// Assert input alignment format
+    #[arg(long = "informat")]
+    informat: Option<String>,
+
+    /// Output alignment format
+    #[arg(long = "outformat", default_value = "Stockholm")]
+    outformat: String,
+
+    /// Use protein alphabet
+    #[arg(long, action = ArgAction::SetTrue)]
+    amino: bool,
+
+    /// Use DNA alphabet
+    #[arg(long, action = ArgAction::SetTrue)]
+    dna: bool,
+
+    /// Use RNA alphabet
+    #[arg(long, action = ArgAction::SetTrue)]
+    rna: bool,
+
+    /// Assign columns with >= symfrac residues as consensus
+    #[arg(long = "fast", conflicts_with = "hand")]
+    fast: bool,
+
+    /// Use RF annotation as consensus columns
+    #[arg(long = "hand", conflicts_with = "fast")]
+    hand: bool,
+
+    /// Consensus residue fraction for --fast construction
+    #[arg(long = "symfrac", default_value = "0.5", value_parser = parse_fraction)]
+    symfrac: f64,
+
+    /// Sequence is called a fragment if L <= x*alignment_length
+    #[arg(long = "fragthresh", default_value = "0.5", value_parser = parse_fraction)]
+    fragthresh: f64,
+
+    /// Random number seed
+    #[arg(long = "seed", default_value = "42")]
+    seed: u32,
+
+    /// Henikoff position-based weights for model-coordinate construction
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["wgsc", "wblosum", "wnone", "wgiven"])]
+    wpb: bool,
+
+    /// Gerstein/Sonnhammer/Chothia tree weights for model-coordinate construction
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["wpb", "wblosum", "wnone", "wgiven"])]
+    wgsc: bool,
+
+    /// Henikoff simple filter weights for model-coordinate construction
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["wpb", "wgsc", "wnone", "wgiven"])]
+    wblosum: bool,
+
+    /// No relative sequence weighting for model-coordinate construction
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["wpb", "wgsc", "wblosum", "wgiven"])]
+    wnone: bool,
+
+    /// Use weights as given in the MSA file for model-coordinate construction
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with_all = ["wpb", "wgsc", "wblosum", "wnone"])]
+    wgiven: bool,
+
+    /// For --wblosum: set identity cutoff
+    #[arg(long = "wid", default_value = "0.62", value_parser = parse_fraction)]
+    wid: f64,
+
+    /// Mask alignment-coordinate range(s), for example 3..8,12..15
+    #[arg(long = "alirange")]
+    alirange: Option<String>,
+
+    /// Mask model-coordinate range(s)
+    #[arg(long = "modelrange")]
+    modelrange: Option<String>,
+
+    /// Map model-coordinate range(s) to alignment coordinates
+    #[arg(long = "model2ali")]
+    model2ali: Option<String>,
+
+    /// Map alignment-coordinate range(s) to model coordinates
+    #[arg(long = "ali2model")]
+    ali2model: Option<String>,
+
+    /// Add to existing mask annotation instead of replacing it
+    #[arg(long = "appendmask", action = ArgAction::SetTrue)]
+    appendmask: bool,
+
+    /// Model mask to apply (string of 'm' and '.' characters)
+    #[arg(long = "modelmask")]
+    modelmask: Option<String>,
+}
+
+fn parse_fraction(s: &str) -> Result<f64, String> {
+    let value = s
+        .parse::<f64>()
+        .map_err(|e| format!("invalid fraction: {e}"))?;
+    if (0.0..=1.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err("value must be between 0 and 1".to_string())
+    }
+}
+
+/// Entry point for the `alimask` subcommand: append a modelmask line to a Stockholm MSA.
+///
+/// Parses the command line, reads the input alignment, and writes a Stockholm output
+/// optionally augmented with a `#=GC MM` model mask line. Corresponds to `main()` in
+/// hmmer/src/alimask.c, with the Rust port focused on the simple mask-annotation flow.
+///
+/// `args` follows command-line conventions: include the program name as the
+/// first element, followed by options and positional arguments. This is a CLI
+/// entry point that reads/writes the selected files and standard streams.
+/// Argument parsing may terminate the process for help or invalid arguments;
+/// command errors may also exit the process instead of returning an error.
+pub fn run(args: Vec<String>) -> std::process::ExitCode {
+    let wid_on_cmdline = args
+        .iter()
+        .any(|arg| arg == "--wid" || arg.starts_with("--wid="));
+    let seed_on_cmdline = args
+        .iter()
+        .any(|arg| arg == "--seed" || arg.starts_with("--seed="));
+    let args =
+        crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
+    let args = Args::parse_from(&args);
+    // C uses esl_opt_IsUsed("--seed"/"--wid"), which is FALSE when the supplied
+    // value equals the option default (42 / 0.62 respectively). So `--seed 42`
+    // and `--wid 0.62` print no header line, matching the no-flag case.
+    let seed_was_requested = seed_on_cmdline && args.seed != 42;
+    let wid_was_requested = wid_on_cmdline && args.wid != 0.62;
+    if [args.amino, args.dna, args.rna]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+        > 1
+    {
+        eprintln!("Error: options --amino, --dna, and --rna are mutually exclusive");
+        std::process::exit(1);
+    }
+    let mode_count = [
+        args.alirange.is_some(),
+        args.modelrange.is_some(),
+        args.model2ali.is_some(),
+        args.ali2model.is_some(),
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count();
+    if mode_count == 0 && args.modelmask.is_none() {
+        // alimask.c: esl_fatal (this port's --modelmask also suffices).
+        eprintln!(
+            "Must specify mask range with --modelrange, --alirange, --model2ali, or --ali2model"
+        );
+        std::process::exit(1);
+    }
+    if mode_count > 1 {
+        eprintln!(
+            "Options --modelrange, --alirange, --model2ali, and --ali2model are mutually exclusive"
+        );
+        std::process::exit(1);
+    }
+    if wid_was_requested && !args.wblosum {
+        eprintln!("Error: --wid only works in combination with --wblosum");
+        std::process::exit(1);
+    }
+    let mapping_mode = args.model2ali.is_some() || args.ali2model.is_some();
+    let outfile = args.outfile.as_ref();
+    if !mapping_mode && outfile.is_none() {
+        eprintln!("alimask --alirange requires <postmsafile>");
+        std::process::exit(1);
+    }
+    if args.msafile == std::path::Path::new("-") && args.informat.is_none() {
+        crate::subcmd::outln!("Must specify --informat to read <alifile> from stdin ('-')");
+        std::process::exit(1);
+    }
+    let informat = args.informat.as_ref().map(|informat| {
+        // Easel's names, plus this port's long-standing `sto` alias.
+        msa::MsaFormat::from_name(informat)
+            .or_else(|| {
+                informat
+                    .eq_ignore_ascii_case("sto")
+                    .then_some(msa::MsaFormat::Stockholm)
+            })
+            .unwrap_or_else(|| {
+                eprintln!("{informat} is not a recognized input sequence file format");
+                std::process::exit(1);
+            })
+    });
+    if !is_stockholm_format(&args.outformat) {
+        eprintln!(
+            "{} is not a recognized output MSA file format",
+            args.outformat
+        );
+        std::process::exit(1);
+    }
+    // C parses the ranges before opening the alignment.
+    let coordinate_ranges = args
+        .alirange
+        .as_deref()
+        .or(args.modelrange.as_deref())
+        .or(args.model2ali.as_deref())
+        .or(args.ali2model.as_deref())
+        .map(parse_ranges)
+        .transpose();
+    let coordinate_ranges = coordinate_ranges.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+
+    // C: esl_msafile_Open with an asserted or guessed alphabet and an
+    // asserted or guessed format.
+    let asserted = if args.dna {
+        Some(AlphabetType::Dna)
+    } else if args.rna {
+        Some(AlphabetType::Rna)
+    } else if args.amino {
+        Some(AlphabetType::Amino)
+    } else {
+        None
+    };
+    let mut afp = msa::MsaFile::open(&args.msafile, informat, asserted)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e));
+    let file_abc = afp.alphabet().clone();
+    let needs_model_map = args.modelrange.is_some() || mapping_mode;
+    let inferred_abc = if needs_model_map && !args.hand {
+        Some(file_abc.clone())
+    } else {
+        None
+    };
+    let weighting_strategy = if args.wnone {
+        RelativeWeighting::None
+    } else if args.wgsc {
+        RelativeWeighting::Gsc
+    } else if args.wblosum {
+        RelativeWeighting::Blosum {
+            identity_cutoff: args.wid,
+        }
+    } else if args.wgiven {
+        RelativeWeighting::Given
+    } else {
+        RelativeWeighting::PositionBased
+    };
+
+    if mapping_mode {
+        write_summary_report(&args, seed_was_requested, wid_was_requested).unwrap_or_else(|e| {
+            eprintln!("Error writing summary output: {}", e);
+            std::process::exit(1);
+        });
+        {
+            let (alignment, _full) = read_one(&mut afp);
+            let alignment = &alignment;
+            let model_to_ali = make_model_to_alignment_map(
+                alignment,
+                inferred_abc.as_ref(),
+                args.hand,
+                args.symfrac,
+                args.fragthresh,
+                weighting_strategy,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
+            let ranges = coordinate_ranges.as_deref().unwrap_or(&[]);
+            if args.model2ali.is_some() {
+                write_model_to_alignment_map(ranges, &model_to_ali).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                });
+            } else {
+                write_alignment_to_model_map(ranges, &model_to_ali, alignment.alen).unwrap_or_else(
+                    |e| {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    },
+                );
+            }
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    let outfile = outfile.expect("checked above");
+    let mut out = std::fs::File::create(outfile).unwrap_or_else(|e| {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    });
+    write_summary_report(&args, seed_was_requested, wid_was_requested).unwrap_or_else(|e| {
+        eprintln!("Error writing summary output: {}", e);
+        std::process::exit(1);
+    });
+
+    {
+        let (alignment, full) = read_one(&mut afp);
+        let (alignment, full) = (&alignment, &full);
+        if let Some(ref mask) = args.modelmask {
+            if mask.len() != alignment.alen {
+                eprintln!(
+                    "Model mask length {} does not match alignment length {}",
+                    mask.len(),
+                    alignment.alen
+                );
+                std::process::exit(1);
+            }
+            if !mask.bytes().all(|b| b == b'm' || b == b'.') {
+                eprintln!("Model mask may only contain 'm' and '.' characters");
+                std::process::exit(1);
+            }
+        }
+
+        let ali_ranges = if args.modelrange.is_some() {
+            let model_to_ali = make_model_to_alignment_map(
+                alignment,
+                inferred_abc.as_ref(),
+                args.hand,
+                args.symfrac,
+                args.fragthresh,
+                weighting_strategy,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
+            coordinate_ranges
+                .as_ref()
+                .map(|ranges| model_ranges_to_alignment_ranges(ranges, &model_to_ali))
+                .transpose()
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                })
+        } else {
+            coordinate_ranges.clone()
+        };
+
+        let mut range_mask = ali_ranges.as_ref().map(|ranges| {
+            // C (alimask.c:368-374): keep_mm = IsUsed("--appendmask"). If the
+            // input MSA has no #=GC MM line, msa->mm is freshly allocated and
+            // keep_mm forced FALSE. When !keep_mm the mask is reset to all '.'.
+            let base = if args.appendmask {
+                alignment.mm.as_deref()
+            } else {
+                None
+            };
+            mask::range_mask(alignment.alen, ranges, base).unwrap_or_else(|e| {
+                eprintln!("{}", crate::subcmd::error_detail(&e));
+                std::process::exit(1);
+            })
+        });
+
+        if args.appendmask {
+            if let (Some(range_mask), Some(modelmask)) = (&mut range_mask, &args.modelmask) {
+                for (dst, src) in range_mask.iter_mut().zip(modelmask.bytes()) {
+                    if src == b'm' {
+                        *dst = b'm';
+                    }
+                }
+            }
+        } else if range_mask.is_none() {
+            range_mask = args.modelmask.as_ref().map(|mask| mask.as_bytes().to_vec());
+        }
+
+        // C re-serializes the whole MSA via esl_msafile_Write(...
+        // eslMSAFILE_STOCKHOLM) -> stockholm_write(fp, msa, cpl=200). C opens
+        // the input through esl_msafile_Open(&abc, ...) with an explicit or
+        // autodetected alphabet (digital mode), so stockholm_write textizes the
+        // sequences: gap chars normalize to '-' and residues become canonical.
+        // For model-coordinate modes, C first calls esl_msa_MarkFragments_old(),
+        // which rewrites leading/trailing non-residues in short fragments to
+        // missing data '~'. We apply the same mutation to the full-fidelity
+        // text model before writing.
+        let write_abc = &file_abc;
+        let mut full = full.clone();
+        if needs_model_map {
+            mark_fragments_old_full(&mut full, write_abc, args.fragthresh);
+        }
+        if let Some(mask) = range_mask.as_deref() {
+            full.mm = Some(mask.to_vec());
+        }
+        // C (alimask.c:380-396): in --modelrange mode the MSA is relative-weighted
+        // before the map is built. --wpb/--wgsc/--wblosum raise eslMSA_HASWGTS, so
+        // the output MSA carries #=GS ... WT lines; --wnone/--wgiven do not.
+        if args.modelrange.is_some() {
+            if let Some(weights) =
+                compute_output_weights(alignment, write_abc, args.hand, weighting_strategy)
+            {
+                full.has_wgts = true;
+                full.wgt = weights;
+            }
+        }
+        let cpl = if is_pfam_format(&args.outformat) {
+            full.alen
+        } else {
+            200
+        };
+        msa::write_stockholm_full(&mut out, &full, cpl, Some(write_abc))
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    }
+
+    std::process::ExitCode::SUCCESS
+}
+
+fn parse_ranges(spec: &str) -> Result<Vec<(usize, usize)>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        let Some((start, end)) = part.split_once("..").or_else(|| part.split_once('-')) else {
+            return Err(format!(
+                "Range flags take coords <from>..<to>; {part} not recognized"
+            ));
+        };
+        let start: usize = start
+            .parse()
+            .map_err(|_| format!("Failed to find <from> or <to> coord in {part}"))?;
+        let end: usize = end
+            .parse()
+            .map_err(|_| format!("Failed to find <from> or <to> coord in {part}"))?;
+        if start > end {
+            return Err(format!(
+                "In range ({part}) <from> can not be larger than <to>"
+            ));
+        }
+        ranges.push((start, end));
+    }
+    Ok(ranges)
+}
+
+fn write_summary_report(
+    args: &Args,
+    seed_was_requested: bool,
+    wid_was_requested: bool,
+) -> std::io::Result<()> {
+    let mut file;
+    let stdout;
+    let out: &mut dyn Write = if let Some(ref path) = args.summary_out {
+        file = std::fs::File::create(path)?;
+        &mut file
+    } else {
+        stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        write_summary_report_to(&mut lock, args, seed_was_requested, wid_was_requested)?;
+        lock.flush()?;
+        return Ok(());
+    };
+
+    write_summary_report_to(out, args, seed_was_requested, wid_was_requested)
+}
+
+fn write_summary_report_to<W: Write + ?Sized>(
+    out: &mut W,
+    args: &Args,
+    seed_was_requested: bool,
+    wid_was_requested: bool,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "# alimask :: append modelmask line to a multiple sequence alignment"
+    )?;
+    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")?;
+    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.")?;
+    writeln!(
+        out,
+        "# Freely distributed under the BSD open source license."
+    )?;
+    writeln!(
+        out,
+        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
+    )?;
+    writeln!(
+        out,
+        "# input alignment file:             {}",
+        args.msafile.display()
+    )?;
+    if let (true, Some(outfile)) = (
+        args.alirange.is_some() || args.modelrange.is_some(),
+        args.outfile.as_ref(),
+    ) {
+        writeln!(
+            out,
+            "# output alignment file:            {}",
+            outfile.display()
+        )?;
+    }
+    if let Some(ref range) = args.alirange {
+        writeln!(out, "# alignment range:                  {range}")?;
+    }
+    if let Some(ref range) = args.modelrange {
+        writeln!(out, "# model range:                      {range}")?;
+    }
+    if args.appendmask {
+        writeln!(out, "# add to existing mask:             [on]")?;
+    }
+    if let Some(ref range) = args.model2ali {
+        writeln!(out, "# ali ranges for model range:      {range}")?;
+    }
+    if let Some(ref range) = args.ali2model {
+        writeln!(out, "# model ranges for ali range:      {range}")?;
+    }
+    if let Some(ref path) = args.summary_out {
+        writeln!(
+            out,
+            "# output directed to file:          {}",
+            path.display()
+        )?;
+    }
+    if args.amino {
+        writeln!(out, "# input alignment is asserted as:   protein")?;
+    }
+    if args.dna {
+        writeln!(out, "# input alignment is asserted as:   DNA")?;
+    }
+    if args.rna {
+        writeln!(out, "# input alignment is asserted as:   RNA")?;
+    }
+    if args.hand {
+        writeln!(
+            out,
+            "# model architecture construction:  hand-specified by RF annotation"
+        )?;
+    }
+    if args.symfrac != 0.5 {
+        writeln!(
+            out,
+            "# sym fraction for model structure: {}",
+            fmt_fixed3(args.symfrac)
+        )?;
+    }
+    if args.fragthresh != 0.5 {
+        writeln!(
+            out,
+            "# seq called frag if L <= x*alen:   {}",
+            fmt_fixed3(args.fragthresh)
+        )?;
+    }
+    // C (alimask.c:171-174): gated on IsUsed("--seed"), which is FALSE when the
+    // supplied value equals the default (42). For seed 0 C prints BOTH lines:
+    // the first `if (seed==0 && fprintf(...)<0)` actually evaluates the fprintf
+    // (printing "one-time arbitrary"), the condition is false, so the `else if`
+    // fprintf("set to: 0") also fires.
+    if seed_was_requested {
+        if args.seed == 0 {
+            writeln!(
+                out,
+                "# random number seed:               one-time arbitrary"
+            )?;
+            writeln!(out, "# random number seed set to:        0")?;
+        } else {
+            writeln!(out, "# random number seed set to:        {}", args.seed)?;
+        }
+    }
+    // C (alimask.c) gates the scheme line on esl_opt_IsUsed of a NON-default
+    // weighting: --wpb is the default, so it never prints a scheme line (even
+    // when given explicitly); only --wgsc/--wblosum/--wnone do.
+    if args.wgsc {
+        writeln!(out, "# relative weighting scheme:        G/S/C")?;
+    }
+    if args.wblosum {
+        writeln!(out, "# relative weighting scheme:        BLOSUM filter")?;
+    }
+    if args.wnone {
+        writeln!(out, "# relative weighting scheme:        none")?;
+    }
+    // C (alimask.c:170): the BLOSUM identity-cutoff line is gated on
+    // IsUsed("--wid"), i.e. printed only when --wid is explicitly supplied,
+    // NOT on --wblosum. (--wgiven has no header line in C at all, F6.)
+    if wid_was_requested {
+        writeln!(out, "# frac id cutoff for BLOSUM wgts:   {:.6}", args.wid)?;
+    }
+    writeln!(
+        out,
+        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
+    )?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn mark_fragments_old_full(msa: &mut msa::FullStockholm, abc: &Alphabet, fragthresh: f64) {
+    for row in &mut msa.aseq {
+        let rlen = row
+            .iter()
+            .filter(|&&ch| {
+                let code = abc.digitize_symbol(ch);
+                code != hmmer_pure_rs::alphabet::DSQ_ILLEGAL
+                    && code != hmmer_pure_rs::alphabet::DSQ_IGNORED
+                    && abc.is_residue(code)
+            })
+            .count();
+        if (rlen as f64) > fragthresh * (msa.alen as f64) {
+            continue;
+        }
+
+        for ch in row.iter_mut() {
+            let code = abc.digitize_symbol(*ch);
+            if code != hmmer_pure_rs::alphabet::DSQ_ILLEGAL
+                && code != hmmer_pure_rs::alphabet::DSQ_IGNORED
+                && abc.is_residue(code)
+            {
+                break;
+            }
+            *ch = b'~';
+        }
+        for ch in row.iter_mut().rev() {
+            let code = abc.digitize_symbol(*ch);
+            if code != hmmer_pure_rs::alphabet::DSQ_ILLEGAL
+                && code != hmmer_pure_rs::alphabet::DSQ_IGNORED
+                && abc.is_residue(code)
+            {
+                break;
+            }
+            *ch = b'~';
+        }
+    }
+}
+
+fn model_ranges_to_alignment_ranges(
+    ranges: &[(usize, usize)],
+    model_to_ali: &[usize],
+) -> Result<Vec<(usize, usize)>, String> {
+    mask::model_ranges_to_alignment(ranges, model_to_ali)
+        .map_err(|e| crate::subcmd::error_detail(&e))
+}
+
+fn make_model_to_alignment_map(
+    alignment: &msa::Msa,
+    abc: Option<&Alphabet>,
+    hand: bool,
+    symfrac: f64,
+    fragthresh: f64,
+    weighting_strategy: RelativeWeighting,
+) -> Result<Vec<usize>, String> {
+    let mut options = ModelColumnOptions::default();
+    options.architecture = if hand {
+        Architecture::Hand
+    } else {
+        Architecture::Fast {
+            symfrac: symfrac as f32,
+        }
+    };
+    options.fragment_threshold = fragthresh as f32;
+    options.weighting = weighting_strategy;
+    let alphabet = abc.map_or(AlphabetType::Unknown, |a| a.abc_type);
+    mask::model_columns(alignment, alphabet, &options).map_err(|e| crate::subcmd::error_detail(&e))
+}
+
+fn write_model_to_alignment_map(
+    ranges: &[(usize, usize)],
+    model_to_ali: &[usize],
+) -> Result<(), String> {
+    crate::subcmd::outln!("model coordinates     alignment coordinates");
+    for &(start, end) in ranges {
+        if start == 0 {
+            return Err(
+                "Mask ranges can not start before position 1; start 0 is invalid".to_string(),
+            );
+        }
+        if end > model_to_ali.len() {
+            return Err(format!(
+                "Maximum mask range {} exceeds computed model length {}",
+                end,
+                model_to_ali.len()
+            ));
+        }
+        crate::subcmd::outln!(
+            "{:8}..{:<8} -> {:8}..{:<8}",
+            start,
+            end,
+            model_to_ali[start - 1],
+            model_to_ali[end - 1]
+        );
+    }
+    Ok(())
+}
+
+fn write_alignment_to_model_map(
+    ranges: &[(usize, usize)],
+    model_to_ali: &[usize],
+    alen: usize,
+) -> Result<(), String> {
+    crate::subcmd::outln!("alignment coordinates     model coordinates");
+    for &(start, end) in ranges {
+        if start == 0 {
+            return Err(
+                "Mask ranges can not start before position 1; start 0 is invalid".to_string(),
+            );
+        }
+        if end > alen {
+            return Err(format!(
+                "Maximum mask range {} exceeds alignment length {}",
+                end, alen
+            ));
+        }
+        let Some(((ali_first, ali_last), (model_first, model_last))) =
+            mask::alignment_range_to_model((start, end), model_to_ali)
+        else {
+            crate::subcmd::outln!("   {:8}..{:<8} ->       -..-  (no map)", start, end);
+            continue;
+        };
+        crate::subcmd::outln!(
+            "   {:8}..{:<8} -> {:8}..{:<8}",
+            ali_first,
+            ali_last,
+            model_first,
+            model_last
+        );
+    }
+    Ok(())
+}
+
+/// Compute the relative weights that C's `alimask` would write as `#=GS ... WT`
+/// in `--modelrange` mode. Returns `Some` only for the weighting schemes that
+/// raise `eslMSA_HASWGTS` in C (`--wpb`/`--wgsc`/`--wblosum`); `--wnone` and
+/// `--wgiven` return `None` (no WT lines written), matching C.
+fn compute_output_weights(
+    alignment: &msa::Msa,
+    abc: &Alphabet,
+    hand: bool,
+    weighting_strategy: RelativeWeighting,
+) -> Option<Vec<f64>> {
+    match weighting_strategy {
+        RelativeWeighting::PositionBased => Some(builder::pb_weights(alignment, abc, !hand)),
+        RelativeWeighting::Gsc => Some(builder::gsc_weights(alignment, abc)),
+        RelativeWeighting::Blosum { identity_cutoff } => {
+            Some(builder::blosum_weights(alignment, abc, identity_cutoff))
+        }
+        RelativeWeighting::None | RelativeWeighting::Given => None,
+    }
+}
+
+/// C: the esl_msafile_Read call in alimask.c: read the one alignment
+/// alimask masks, exiting as esl_msafile_ReadFailure does when it is
+/// malformed or missing. Returns it in the model the mask computations use
+/// and in the full-fidelity model the Stockholm writer uses.
+fn read_one(afp: &mut msa::MsaFile) -> (msa::Msa, msa::FullStockholm) {
+    let alignment = match afp.read() {
+        Ok(Some(m)) => m,
+        Ok(None) => crate::subcmd::exit_on_msa_error(afp.empty_error()),
+        Err(e) => crate::subcmd::exit_on_msa_error(e),
+    };
+    let full = match afp.format() {
+        msa::MsaFormat::Stockholm | msa::MsaFormat::Pfam => {
+            msa::read_stockholm_full_from_reader(BufReader::new(afp.last_record_text()))
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        }
+        _ => None,
+    }
+    .unwrap_or_else(|| msa::FullStockholm::from_msa(&alignment));
+    (alignment, full)
+}
+
+fn is_stockholm_format(format: &str) -> bool {
+    format.eq_ignore_ascii_case("stockholm")
+        || format.eq_ignore_ascii_case("sto")
+        || format.eq_ignore_ascii_case("pfam")
+}
+
+fn is_pfam_format(format: &str) -> bool {
+    format.eq_ignore_ascii_case("pfam")
+}

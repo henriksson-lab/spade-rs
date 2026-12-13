@@ -3,6 +3,8 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::ops::{Index, IndexMut};
@@ -510,6 +512,7 @@ struct KmerMultiplicityCounter {
 impl KmerMultiplicityCounter {
     const SOLID_THRESHOLD: u64 = 2;
     const HEADROOM: f64 = 1.2;
+    const DIGESTS_PER_BATCH: usize = 512;
 
     fn new(size: usize) -> io::Result<Self> {
         let capacity = ((size as f64 * Self::HEADROOM) as u64).saturating_add(1);
@@ -519,32 +522,34 @@ impl KmerMultiplicityCounter {
         })
     }
 
-    fn add(&self, kmer: &Kmer) {
-        if !self
-            .cqf
-            .add_capped(kmer.get_hash(0) as u64, Self::SOLID_THRESHOLD, true, true)
-        {
+    fn add_batch(&self, digests: &[u64]) {
+        if !self.cqf.add_capped_batch(digests, Self::SOLID_THRESHOLD) {
             self.overflow.store(true, Ordering::Relaxed);
         }
     }
 
     fn process(&self, read: &SingleRead, probabilities: &QualityProbabilities, threshold: i32) {
         let (mut generator, _) = trimmed_generator(read, probabilities, threshold);
+        let mut digests = [0; Self::DIGESTS_PER_BATCH];
+        let mut len = 0;
         while generator.has_more() {
             let kmer = *generator.kmer();
-            self.add(&kmer);
-            self.add(&!kmer);
+            digests[len] = kmer.get_hash(0) as u64;
+            digests[len + 1] = (!kmer).get_hash(0) as u64;
+            len += 2;
+            if len == digests.len() {
+                self.add_batch(&digests);
+                len = 0;
+            }
             generator.advance();
+        }
+        if len != 0 {
+            self.add_batch(&digests[..len]);
         }
     }
 
     fn overflowed(&self) -> bool {
         self.overflow.load(Ordering::Relaxed)
-    }
-
-    fn solid(&self, kmer: &Kmer) -> bool {
-        self.overflowed()
-            || self.cqf.lookup(kmer.get_hash(0) as u64, false) >= Self::SOLID_THRESHOLD
     }
 }
 
@@ -620,14 +625,20 @@ impl KmerDataCounter {
                 eprintln!(
                     "K-mer multiplicity filter is full (k-mer count was underestimated); singleton k-mer filtering is disabled for this run"
                 );
+                None
+            } else {
+                // The counting workers have joined. Share the completed filter
+                // with the splitter's workers without locking each lookup.
+                Some(counter.cqf.freeze())
             }
-            Some(counter)
         } else {
             None
         };
 
         let splitter = HammerFilteringKmerSplitter::new(config, |kmer: &Kmer| {
-            filter.as_ref().is_none_or(|filter| filter.solid(kmer))
+            filter.as_ref().is_none_or(|filter| {
+                filter.lookup(kmer.get_hash(0) as u64) >= KmerMultiplicityCounter::SOLID_THRESHOLD
+            })
         })?;
         let storage = KmerDiskCounter::in_directory(&config.input_working_dir, splitter)?
             .count(self.num_files, threads)?;

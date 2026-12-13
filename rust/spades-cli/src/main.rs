@@ -12,7 +12,7 @@ use std::{
 };
 
 use spades_core::{
-    common::utils::logger::error_codes::ErrorCodes,
+    common::utils::logger::{error_codes::ErrorCodes, workflow::StagePanicked},
     projects::spades::pipeline::{
         spades::{self, Runtime, WorkflowOutcome},
         spades_pipeline::{
@@ -25,12 +25,12 @@ use spades_core::{
 
 mod workflow_warnings;
 
-struct Log<'a> {
-    terminal: io::StdoutLock<'a>,
+struct Log {
+    terminal: io::Stdout,
     file: File,
 }
 
-impl Write for Log<'_> {
+impl Write for Log {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.terminal.write_all(data)?;
         self.file.write_all(data)?;
@@ -56,11 +56,21 @@ fn internal_stage(args: &[OsString]) -> io::Result<()> {
             "workflow stage name must be UTF-8",
         )
     })?;
-    spades::run_internal_stage(Path::new(manifest), stage, &mut io::stdout().lock())
+    spades::run_internal_stage(Path::new(manifest), stage, &mut io::stdout())
 }
 
 fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
     let options = invocation.options;
+    if let Some(aligner) = options.correction.polishing_aligner
+        && aligner != spades_core::projects::corrector::config_struct::PolishingAligner::Bwa
+        && !cfg!(feature = "modern-aligners")
+        && !options.execution.only_generate_config.unwrap_or_default()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this SPAdes build requires the modern-aligners feature for the selected polishing aligner",
+        ));
+    }
     let executable = env::current_exe()?;
     let executable_dir = executable.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(&options.output_dir)?;
@@ -90,7 +100,7 @@ fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
         .append(true)
         .open(&log_file)?;
     let mut log = Log {
-        terminal: io::stdout().lock(),
+        terminal: io::stdout(),
         file,
     };
     writeln!(log, "SPAdes version: {}", spades::VERSION.trim())?;
@@ -155,6 +165,9 @@ fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
 fn exit_on_error(error: io::Error) -> ExitCode {
     eprintln!("\n== Error ==  {error}");
     let cause = error.get_ref();
+    if cause.is_some_and(|error| error.is::<StagePanicked>()) {
+        return ExitCode::from(StagePanicked::EXIT_CODE);
+    }
     if cause.is_some_and(|error| error.is::<StageOutputFailure>()) {
         return ExitCode::from(ErrorCodes::GeneralError as u8);
     }

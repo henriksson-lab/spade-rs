@@ -3,11 +3,70 @@
 // All Rights Reserved. See upstream LICENSE for details.
 
 use std::{
+    cell::Cell,
     io,
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
 static MEMORY_LIMIT_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy)]
+struct MemoryBudget {
+    bytes: usize,
+    initial_peak: usize,
+}
+
+thread_local! {
+    static ACTIVE_BUDGET: Cell<Option<MemoryBudget>> = const { Cell::new(None) };
+}
+
+fn memory_bytes(gib: usize) -> io::Result<usize> {
+    gib.checked_mul(1 << 30).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "memory limit exceeded platform range",
+        )
+    })
+}
+
+pub(crate) enum StageMemoryLimit {
+    InProcess { _budget: ScopedMemoryBudget },
+    Isolated { _limit: ScopedMemoryLimit },
+}
+
+impl StageMemoryLimit {
+    pub(crate) fn set(memory_gib: usize, in_process: bool) -> io::Result<Self> {
+        if in_process {
+            Ok(Self::InProcess {
+                _budget: ScopedMemoryBudget::set(memory_gib)?,
+            })
+        } else {
+            Ok(Self::Isolated {
+                _limit: ScopedMemoryLimit::set(memory_gib)?,
+            })
+        }
+    }
+}
+
+/// Workflow allocation budget for estimators on the stage thread.
+pub(crate) struct ScopedMemoryBudget(Option<MemoryBudget>);
+
+impl ScopedMemoryBudget {
+    fn set(memory_gib: usize) -> io::Result<Self> {
+        let bytes = memory_bytes(memory_gib)?.min(process_memory_limit().unwrap_or(usize::MAX));
+        let budget = MemoryBudget {
+            bytes,
+            initial_peak: get_used_memory(),
+        };
+        Ok(Self(ACTIVE_BUDGET.with(|slot| slot.replace(Some(budget)))))
+    }
+}
+
+impl Drop for ScopedMemoryBudget {
+    fn drop(&mut self) {
+        ACTIVE_BUDGET.with(|slot| slot.set(self.0));
+    }
+}
 
 pub(crate) struct ScopedMemoryLimit {
     _lock: MutexGuard<'static, ()>,
@@ -16,16 +75,11 @@ pub(crate) struct ScopedMemoryLimit {
 
 impl ScopedMemoryLimit {
     pub(crate) fn set(memory_gib: usize) -> io::Result<Self> {
-        let bytes = memory_gib.checked_mul(1 << 30).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "memory limit exceeded platform range",
-            )
-        })?;
+        let bytes = memory_bytes(memory_gib)?;
         let _lock = MEMORY_LIMIT_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let restore = match get_memory_limit().and_then(|previous| {
+        let restore = match process_memory_limit().and_then(|previous| {
             limit_memory(bytes)?;
             Ok(previous)
         }) {
@@ -89,13 +143,20 @@ pub fn limit_memory(_: usize) -> io::Result<()> {
     ))
 }
 
-#[cfg(unix)]
 pub fn get_memory_limit() -> io::Result<usize> {
+    match ACTIVE_BUDGET.with(Cell::get) {
+        Some(budget) => Ok(budget.bytes),
+        None => process_memory_limit(),
+    }
+}
+
+#[cfg(unix)]
+fn process_memory_limit() -> io::Result<usize> {
     Ok(usize::try_from(address_space_limit()?.rlim_cur).unwrap_or(usize::MAX))
 }
 
 #[cfg(not(unix))]
-pub fn get_memory_limit() -> io::Result<usize> {
+fn process_memory_limit() -> io::Result<usize> {
     Ok(usize::MAX)
 }
 
@@ -133,7 +194,13 @@ pub fn get_used_memory() -> usize {
 }
 
 pub fn get_free_memory() -> usize {
-    get_memory_limit()
-        .unwrap_or(usize::MAX)
-        .saturating_sub(get_used_memory())
+    let used = get_used_memory();
+    match ACTIVE_BUDGET.with(Cell::get) {
+        Some(budget) => budget
+            .bytes
+            .saturating_sub(used.saturating_sub(budget.initial_peak)),
+        None => process_memory_limit()
+            .unwrap_or(usize::MAX)
+            .saturating_sub(used),
+    }
 }

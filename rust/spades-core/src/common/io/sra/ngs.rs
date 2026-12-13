@@ -1,6 +1,8 @@
 // NCBI NGS version-1 ABI declarations adapted from ngs-sdk/ngs/itf.
 // Those NCBI interface declarations are United States Government work.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{
     cell::UnsafeCell,
     ffi::{CStr, CString, c_char, c_void},

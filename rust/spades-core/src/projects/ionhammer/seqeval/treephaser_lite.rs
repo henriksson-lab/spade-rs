@@ -2,6 +2,8 @@
 // Copyright (C) 2013 Ion Torrent Systems, Inc.
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{array, mem};
 
 use super::base_caller_utils::FlowOrder;

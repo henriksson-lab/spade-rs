@@ -1,23 +1,111 @@
-# SPAdes in Rust
+# spade-rs
 
-This repository ports SPAdes `4.4.0-dev` from upstream revision `76a8a75d7d50ac8b6b462483b95f630a0d417a7f`. The `spades` command uses clap and calls the reusable `spades-core` library. See the [porting plan](PORTING_PLAN.md) for the source mapping and build instructions and the [porting status](PORTING_STATUS.md) for parity results.
+A Rust port of [SPAdes](https://github.com/ablab/spades) `4.4.0-dev`, a genome assembler with isolate, metagenomic, RNA, plasmid, viral, and biosynthetic gene cluster workflows. The port tracks upstream revision `76a8a75d7d50ac8b6b462483b95f630a0d417a7f`.
 
-The [proposed library API](LIBRARY_API.md) includes Rust examples for file-backed and custom read sources, in-memory results, and caller-provided output sinks.
+- Local workflows and all three polishing aligners run in process. Callers can reuse a loaded alignment index across samples.
+- HMMER and Easel run in Rust. PathRacer and biosynthetic gene cluster workflows have been checked against the pinned implementation.
+- The build matrix covers Linux, Apple Silicon macOS, Intel macOS, and 64-bit Windows.
 
-## Command line
+## About this translation
 
-The workspace builds one executable, `spades`. Assembly uses the existing options, such as `spades --meta`. Standalone tools are subcommands, such as `spades hammer`, `spades kmercount`, and `spades bwa`. Run `spades --help` for the list. Former standalone names also work as subcommand aliases where the spelling changed. Build with Cargo's `mpi` feature to enable `spades hpc` in the same executable.
+This LLM-assisted port aims to reproduce the pinned SPAdes outputs. The source layout and function names follow upstream where practical so changes can be audited against the original. The Rust library lets applications call stages directly, capture their logs, and reuse loaded indexes. See the [SPAdes manual](https://ablab.github.io/spades/) for assembly guidance and report port-specific bugs in the [spade-rs issue tracker](https://github.com/henriksson-lab/spade-rs/issues).
 
-## TODO for self-contained execution and WebAssembly
+The default build still links pinned BWA C code and zlib for graph mapping, polishing, and the standalone BWA tool. [Compatibility and known differences](COMPATIBILITY.md)
 
-The goal is a self-contained SPAdes executable and a WebAssembly build of the assembly library. Packaging all tools in `spades` is the first step. Local runs still launch subprocesses of the same executable, and several algorithms still use native code.
+## Installation
 
-- [ ] **Run local stages in process.** Route local `--internal-stage` subprocesses through the existing library dispatcher. This covers read correction with BayesHammer or IonHammer, assembly, compression, file preparation, and output processing. Keep memory limits and errors scoped to the run.
-- [ ] **Replace the BWA command boundary and native BWA dependency.** Mismatch polishing launches `spades bwa index` and `spades bwa mem`. Other mapping paths also use BWA through FFI. Provide in-process Rust operations for both uses, preserve alignment and polishing behavior, and keep `spades bwa` as a CLI front end. This also removes the target zlib dependency used by vendored BWA.
-- [ ] **Port the remaining C and C++ helpers.** The current build links Edlib, BooPHF, GQF, NLopt, Boost Math, SPOA, SSW, and HMMER/Easel. Replace each dependency with a Rust implementation and check output and performance parity. Replace BooPHF’s GCC/OpenMP execution with Rust threading. [Native build inventory](rust/spades-core/build.rs)
-- [ ] **Give optional host integrations explicit boundaries.** Distributed runs use the native MPI runtime and `mpiexec` or Slurm’s `sbatch` and `srun`. Grid profiling can launch Valgrind. SRA input can load the system NCBI NGS library. Keep these capabilities optional and return an error when the selected target lacks the needed integration. Provide a portable SRA reader before offering SRA input in WebAssembly.
-- [ ] **Make scratch and execution portable.** Replace direct assumptions about temporary files, memory mapping, native threads, and process memory limits with explicit backends. Provide a single-threaded WebAssembly path and in-memory input, scratch, and output for browsers. A WASI CLI can also use directories supplied by the host. Read bundled configurations and profiles directly from memory where their consumers support it.
+From a checkout, install a C toolchain and zlib development headers, then build the launcher.
 
-Verify a local WebAssembly assembly run against pinned upstream outputs. Keep the 1- and 8-thread native performance checks as platform-specific implementations are replaced.
+```sh
+git submodule update --init spades
+cargo build --manifest-path rust/Cargo.toml --release --locked --bin spades
+```
 
-See [compatibility with upstream](COMPATIBILITY.md) for parity results, optional stage diagnostics, and known behavior differences.
+The executable is `rust/target/release/spades`. See the [build and packaging instructions](PORTING_PLAN.md#building-the-rust-launcher) for system dependencies and release notices.
+
+| Cargo feature | Enables |
+| --- | --- |
+| `modern-aligners` | Optional minibwa and BWA-MEM2 backends for post-assembly polishing |
+| `mpi` | Native MPI support and the `spades hpc` subcommand |
+| `sra` | Reading local `.sra` archives on Unix through an installed NCBI VDB/NGS shared library |
+
+## Usage
+
+```sh
+spades -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o assembly
+spades --meta -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o metagenome
+spades --rna -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o transcriptome
+```
+
+With `modern-aligners` enabled, choose a polishing backend with `--careful --polishing-aligner minibwa` or `--careful --polishing-aligner bwa-mem2`. Bundled BWA is the default for upstream compatibility. The alternative aligners can produce different corrections. [minibwa-rs](https://github.com/henriksson-lab/minibwa-rs) · [bwa-mem2-pure-rs](https://github.com/henriksson-lab/bwa-mem2-pure-rs)
+
+Run `spades --help` for assembly options and standalone tools such as `spades hammer`, `spades kmercount`, and `spades bwa`. Former tool names work as subcommand aliases where the spelling changed. Assembly outputs include contig and scaffold FASTAs and assembly graphs. Consult the [upstream output documentation](https://ablab.github.io/spades/output.html) for the files from each mode.
+
+## Library API
+
+A loaded `PolishingIndex` can align several samples against one reference. Each mapping call takes a thread budget.
+
+```rust
+use std::{io, path::Path};
+use spades_core::projects::corrector::{
+    config_struct::PolishingAligner,
+    polishing_index::{PolishingIndex, ReadFiles},
+};
+
+fn map_samples() -> io::Result<()> {
+    let mut index = PolishingIndex::build(PolishingAligner::Bwa, Path::new("reference.fa"), 8)?;
+    for (reads, sam) in [("sample_a.fq.gz", "sample_a.sam"), ("sample_b.fq.gz", "sample_b.sam")] {
+        index.map(ReadFiles::Single(Path::new(reads)), 8, Path::new(sam))?;
+    }
+    Ok(())
+}
+```
+
+See the [library API guide](LIBRARY_API.md) for paired and interlaced mapping and the proposed assembly interface for custom read sources and in-memory results. The [porting plan](PORTING_PLAN.md) documents the typed workflow entry point.
+
+## Architecture
+
+| Path | Role |
+| --- | --- |
+| [`rust/spades-cli`](rust/spades-cli) | Clap launcher and standalone subcommands |
+| [`rust/spades-core`](rust/spades-core) | Assembly, read correction, polishing, workflows, and shared library code |
+| [`rust/vendor/hmmer-pure-rs`](rust/vendor/hmmer-pure-rs/SPADES.md) | Pinned HMMER and Easel code for PathRacer and BGC |
+| [`rust/`](rust) | Rust ports of [BooPHF](rust/boophf/SOURCES.md), [GQF](rust/gqf/SOURCE.md), [Edlib](rust/edlib), [SSW](rust/ssw/SOURCES.md), and the [NLopt and Boost.Math routines](rust/coverage-math/SOURCES.md) used by SPAdes |
+| [`spades/`](spades) | Pinned upstream source, native BWA, and bundled assets |
+
+Hybrid gap consensus uses the Rust SPOA implementation from `spoars`. [Compatibility details](COMPATIBILITY.md)
+
+## Testing
+
+```sh
+rust/target/release/spades --test
+python3 tests/real-data/run.py --spades rust/target/release/spades --fixture-dir /path/to/fixture-cache
+```
+
+The real-data runner compares output hashes for public E. coli isolate restart and yeast RNA-seq fixtures. See the [fixture guide](tests/real-data/README.md) for cache setup and [porting status](PORTING_STATUS.md) for the larger parity record.
+
+## Performance
+
+A release comparison on 200,000 BMock12 read pairs at eight threads reproduced all 17 checked files. The reported upstream time is the refreshed run on the same host.
+
+| Build | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| Pinned SPAdes | 1m52s | 1,332 MiB |
+| Rust port | 1m31s | 1,132 MiB |
+
+See the [assembly benchmarks](PORTING_STATUS.md#bmock12-one--and-eight-thread-benchmark) and [polishing benchmarks](PORTING_STATUS.md#in-process-polishing) for 1- and 8-thread results and memory use.
+
+## Remaining work
+
+- [ ] Port legacy BWA to Rust and verify graph mapping, alignment, and polishing parity.
+- [ ] Keep optional host integrations explicit. MPI and Slurm use system launchers. The interactive `spades online-vis` command `show_position` writes a DOT file and opens it with `xdg-open`.
+
+WebAssembly support is deferred.
+
+## License
+
+[GNU General Public License v2.0](spades/GPLv2.txt). See the [build instructions](PORTING_PLAN.md#building-the-rust-launcher) for third-party notices.
+
+## Citing
+
+Cite the [SPAdes publication](https://doi.org/10.1002/cpbi.102) and record the spade-rs Git revision you used. The [upstream README](spades/README.md) lists citations for specific assembly modes.

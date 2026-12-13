@@ -2,6 +2,8 @@
 // Copyright (C) 2013 Ion Torrent Systems, Inc.
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::{eprintln, println};
+
 use std::{borrow::Cow, fmt::Write as _};
 
 use noodles_sam::alignment::{

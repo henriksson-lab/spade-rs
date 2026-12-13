@@ -10,7 +10,7 @@ pub mod graph;
 pub mod kmers;
 pub mod reads;
 pub mod sam;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "sra"))]
 pub mod sra;
 pub mod utils;
 

@@ -1,0 +1,6 @@
+[package]
+name = "spades-coverage-math"
+version = "0.1.0"
+edition = "2024"
+license = "MIT AND BSL-1.0"
+description = "NLopt and Boost.Math routines used by SPAdes"

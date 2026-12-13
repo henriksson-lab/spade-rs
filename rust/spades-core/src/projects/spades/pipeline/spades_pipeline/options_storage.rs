@@ -418,6 +418,7 @@ pub struct CorrectionOptions {
     pub disable_gzip_output: Option<bool>,
     pub careful: Option<bool>,
     pub mismatch_correction: Option<bool>,
+    pub polishing_aligner: Option<crate::projects::corrector::config_struct::PolishingAligner>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -454,7 +455,6 @@ pub struct GridOptions {
     pub extra: Option<String>,
     pub wait: Option<bool>,
     pub profile: Option<bool>,
-    pub valgrind: Option<bool>,
     pub coredump: Option<bool>,
 }
 

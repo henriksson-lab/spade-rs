@@ -10,10 +10,7 @@ use super::super::{
     commands_parser::{Command, shell_command, write_commands_to_mpi_sh},
     options_storage::WorkflowOptions,
 };
-use super::{
-    executor_base::{self, CommandDispatch, ExecutionOutcome},
-    executor_local,
-};
+use super::executor_base::{self, CommandDispatch, ExecutionOutcome};
 
 pub struct Executor<'a> {
     options: &'a WorkflowOptions,
@@ -36,9 +33,6 @@ impl<'a> Executor<'a> {
             "-np".into(),
             grid.nodes().to_string(),
         ];
-        if grid.valgrind.unwrap_or_default() {
-            words.push("valgrind".into());
-        }
         words.extend(command.to_mpi_list());
         words
     }
@@ -55,7 +49,11 @@ impl<'a> Executor<'a> {
                 writeln!(log, "\n== Running: {}\n", shell_command(&words))?;
                 executor_base::run_process(&words, log)
             } else {
-                executor_local::run_command(command, log, &mut dispatch)
+                writeln!(log, "\n== Running: {}\n", command.sh_str())?;
+                if dispatch(command, log)? == CommandDispatch::External {
+                    executor_base::run_process(&command.to_list(), log)?;
+                }
+                Ok(())
             }
         })
     }

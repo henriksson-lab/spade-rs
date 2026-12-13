@@ -1,4 +1,7 @@
 pub mod bwa_index;
+#[cfg(feature = "modern-aligners")]
+pub mod bwa_mem2;
+pub mod bwa_polishing;
 pub mod bwa_sequence_mapper;
 pub mod edge_index;
 pub mod edge_index_refiller;
@@ -8,9 +11,11 @@ pub mod kmer_mapper;
 pub mod kmer_sequence_mapper;
 pub mod long_read_mapper;
 pub mod long_read_storage;
+#[cfg(feature = "modern-aligners")]
+pub mod minibwa;
 pub mod pacbio;
 pub mod rna;
 pub mod sequence_mapper;
 pub mod sequence_mapper_fwd;
-pub mod striped_smith_waterman;
 pub mod sequence_mapper_notifier;
+pub mod striped_smith_waterman;

@@ -2,6 +2,8 @@
 // Copyright (c) 2020-2022 Saint Petersburg State University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{cell::RefCell, io, path::PathBuf, rc::Rc};
 
 use crate::common::{

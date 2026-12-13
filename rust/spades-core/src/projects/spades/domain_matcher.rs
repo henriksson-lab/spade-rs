@@ -2,6 +2,8 @@
 // Copyright (c) 2018-2022 Saint Petersburg State University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::{eprintln, inherit};
+
 use std::{
     ffi::CString,
     fs::{self, File},
@@ -282,7 +284,7 @@ impl DomainMatcher {
                 let (assigned, rest) = std::mem::take(&mut remaining).split_at_mut(count);
                 remaining = rest;
                 let match_models = &match_models;
-                jobs.push(scope.spawn(move || match_models(assigned)));
+                jobs.push(scope.spawn(inherit(move || match_models(assigned))));
             }
             let mut result = match_models(first);
             for job in jobs {

@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
+use crate::common::utils::logger::workflow::inherit;
+
 use super::read_stream::ReadStream;
 
 /// Prefetch ordered batches from an exclusively borrowed stream for one consumer.
@@ -27,32 +29,35 @@ pub(super) fn read_batches<R: Default + Send>(
         let cancelled = &cancelled;
         let feeder = thread::Builder::new()
             .name("spades-read-prefetch".into())
-            .spawn_scoped(scope, move || -> io::Result<()> {
-                let mut batch = Vec::with_capacity(batch_size);
-                loop {
-                    while batch.len() < batch_size {
-                        if cancelled.load(Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        if stream.eof() {
-                            if !batch.is_empty() {
-                                let _ = ready.send(batch);
+            .spawn_scoped(
+                scope,
+                inherit(move || -> io::Result<()> {
+                    let mut batch = Vec::with_capacity(batch_size);
+                    loop {
+                        while batch.len() < batch_size {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return Ok(());
                             }
+                            if stream.eof() {
+                                if !batch.is_empty() {
+                                    let _ = ready.send(batch);
+                                }
+                                return Ok(());
+                            }
+                            let mut record = R::default();
+                            stream.read(&mut record)?;
+                            batch.push(record);
+                        }
+                        if ready.send(batch).is_err() {
                             return Ok(());
                         }
-                        let mut record = R::default();
-                        stream.read(&mut record)?;
-                        batch.push(record);
+                        let Ok(next) = spare.recv() else {
+                            return Ok(());
+                        };
+                        batch = next;
                     }
-                    if ready.send(batch).is_err() {
-                        return Ok(());
-                    }
-                    let Ok(next) = spare.recv() else {
-                        return Ok(());
-                    };
-                    batch = next;
-                }
-            })?;
+                }),
+            )?;
 
         let output = (|| {
             for mut batch in &batches {

@@ -1,5 +1,7 @@
 // All rights reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{cell::RefCell, io, rc::Rc};
 
 use crate::common::assembly_graph::core::basic_graph_stats::{

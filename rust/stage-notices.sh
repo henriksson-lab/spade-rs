@@ -80,9 +80,7 @@ if [[ -n $supplemental && -f $supplemental/SOURCES.md ]]; then
     copy_notice "$supplemental/SOURCES.md" "$destination/SOURCES.md"
 fi
 
-for file in LICENSE GPLv2.txt src/bwa/LICENSE.txt include/sse2neon/LICENSE \
-    src/spoa/LICENSE src/hmmer/LICENSE src/easel/LICENSE src/nlopt/COPYING src/zlib-ng/LICENSE.md \
-    src/nlopt/{bobyqa,cobyla,esch,newuoa}/COPYRIGHT; do
+for file in LICENSE GPLv2.txt src/bwa/LICENSE.txt src/hmmer/LICENSE src/easel/LICENSE; do
     case "$file" in
         LICENSE|GPLv2.txt) native_file "spades/$file" ;;
         *) native_file "spades/ext/$file" ;;
@@ -99,13 +97,8 @@ native_comment spades/ext/src/bwa/is.c 1 25
 native_comment spades/ext/src/bwa/kbtree.h 1 26
 native_comment spades/ext/include/boomphf/BooPHF.h 65 81
 native_comment spades/ext/include/xxh/xxhash.h 1 34
-native_comment spades/ext/src/nlopt/util/mt19937ar.c 1 48
 native_comment spades/ext/src/ssw/ssw.c 1 36
 native_comment spades/ext/include/ssw/ssw.h 1 9
-native_comment spades/ext/include/sse2neon/sse2neon.h 4 49
-native_comment spades/ext/src/spoa/src/simd_alignment_engine_dispatcher.cpp 1 1
-native_comment spades/ext/src/spoa/src/simd_alignment_engine_implementation.hpp 1 1
-native_comment spades/ext/src/spoa/include/spoa/architectures.hpp 1 1
 native_comment spades/ext/src/hmmer/CMakeLists.txt 4 4
 hmmer=$destination/native/spades/ext/src/hmmer
 if [[ -f $hmmer/LICENSE && -f $hmmer/CMakeLists.txt.4-4.txt ]]; then
@@ -131,11 +124,13 @@ native_comment spades/ext/include/boost/math/special_functions/gamma.hpp 1 8
 native_comment spades/ext/include/boost/math/distributions/skew_normal.hpp 1 5
 native_comment spades/ext/include/boost/math/distributions/normal.hpp 1 6
 
-for component in edlib boophf gqf; do
-    if [[ -z $supplemental ]] || ! copy_notice_files "$supplemental/native/$component" "$destination/native/$component"; then
-        warn_missing "vendored $component upstream license (SUPPLEMENTAL_DIR/native/$component/)"
-    fi
+copy_notice "$script_dir/edlib/LICENSE" "$destination/native/edlib/LICENSE"
+for component in boophf gqf ssw; do
+    copy_notice "$script_dir/$component/LICENSE" "$destination/native/$component/LICENSE"
 done
+copy_notice "$script_dir/coverage-math/LICENSE-NLopt" "$destination/native/nlopt/LICENSE"
+copy_notice "$script_dir/coverage-math/LICENSE-BOOST" "$destination/native/boost/LICENSE_1_0.txt"
+copy_notice "$script_dir/vendor/hmmer-pure-rs/LICENSE" "$destination/cargo/hmmer-pure-rs-0.10.0/LICENSE"
 
 # Include resolved build dependencies and proc macros for the selected target.
 jq -j '
@@ -169,14 +164,10 @@ while IFS= read -r -d '' name && IFS= read -r -d '' version && \
     if [[ $found == 0 ]]; then
         warn_missing "Cargo package $package (SUPPLEMENTAL_DIR/cargo/$package/)"
     fi
-    if [[ $name == ryu && -f $directory/LICENSE-BOOST ]]; then
-        copy_notice "$directory/LICENSE-BOOST" "$destination/native/boost/LICENSE_1_0.txt"
+    if [[ $name == spoars && -f $directory/THIRD-PARTY.md ]]; then
+        copy_notice "$directory/THIRD-PARTY.md" "$destination/cargo/$package/THIRD-PARTY.md"
     fi
 done
-
-if [[ ! -f $destination/native/boost/LICENSE_1_0.txt ]]; then
-    warn_missing 'Boost Software License text (locked ryu LICENSE-BOOST)'
-fi
 
 rust_docs=$(rustc --print sysroot)/share/doc/rust
 if [[ -f $rust_docs/COPYRIGHT-library.html ]]; then

@@ -3,6 +3,8 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::collections::BTreeSet;
 
 use noodles_sam::{

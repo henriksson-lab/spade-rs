@@ -3,6 +3,8 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::{eprintln, inherit, println, stdout};
+
 use std::fs::{File, remove_file};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -222,7 +224,7 @@ fn l_means_clustering(
 }
 
 fn print_centers(label: &str, centers: &[Center]) {
-    let mut output = io::stdout().lock();
+    let mut output = stdout();
     let _ = writeln!(output, "{label}");
     for center in centers {
         let _ = writeln!(output, "    {}", format_expanded_seq(&center.center));
@@ -240,7 +242,7 @@ fn subcluster_single(
     }
     let debug = config.bayes_debug_output != 0;
     if debug {
-        let mut output = io::stdout().lock();
+        let mut output = stdout();
         let _ = writeln!(output, "  kmers:");
         for &index in block {
             let _ = writeln!(output, "{}", data.kmer(index));
@@ -284,7 +286,7 @@ fn subcluster_single(
     for l in 1..=max_l {
         let likelihood = l_means_clustering(config, l, &kmers, &mut indices, &mut centers);
         if debug {
-            let mut output = io::stdout().lock();
+            let mut output = stdout();
             let _ = write!(output, "    indices: ");
             for index in &indices {
                 let _ = write!(output, "{index} ");
@@ -308,7 +310,7 @@ fn subcluster_single(
     }
 
     if debug {
-        let mut output = io::stdout().lock();
+        let mut output = stdout();
         let _ = writeln!(output, "Centers: ");
         for (center, position) in best_centers.iter().zip(&centers_in_cluster) {
             let _ = write!(output, "  {:4}: ", center.count);
@@ -357,7 +359,7 @@ fn subcluster_single(
     }
 
     if debug && block.len() > 2 {
-        let mut output = io::stdout().lock();
+        let mut output = stdout();
         let _ = writeln!(output, "\nAfter the check we got centers: ");
         for (center, position) in best_centers.iter().zip(&centers_in_cluster) {
             let _ = write!(
@@ -623,7 +625,7 @@ impl<'a> KmerClustering<'a> {
                 let workers: Vec<_> = active
                     .chunks(work_per_thread)
                     .map(|chunk| {
-                        scope.spawn(move || {
+                        scope.spawn(inherit(move || {
                             chunk
                                 .iter()
                                 .map(|&(index, class)| {
@@ -633,7 +635,7 @@ impl<'a> KmerClustering<'a> {
                                     (index, subcluster_single(data, config, probabilities, class))
                                 })
                                 .collect::<Vec<_>>()
-                        })
+                        }))
                     })
                     .collect();
                 for worker in workers {

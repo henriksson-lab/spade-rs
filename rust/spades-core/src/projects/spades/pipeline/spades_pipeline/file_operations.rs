@@ -261,6 +261,10 @@ fn check_reads_file_format(
             "File with reads has unsupported format (FASTA, FASTQ, BAM, SRA, GFA): {path}"
         ))
     })?;
+    #[cfg(not(all(unix, feature = "sra")))]
+    if format == ReadFormat::Sra {
+        return Err(crate::common::io::reads::parser::sra_unsupported());
+    }
     if format == ReadFormat::Bam && !options.correction.ion_torrent {
         return Err(invalid_data(format!(
             "BAM format requires IonTorrent mode: {path}"

@@ -136,6 +136,39 @@ Use the same typed mode selection, configuration overlays, k-mer scheduling, inp
 
 Validate the mode, library composition, and requested products before consuming a one-shot source. Return an explicit unsupported error for modes, library kinds, or products that have yet to be exposed through the library. Existing CLI support and parity results are the reference for each addition. [Mode parity results](PORTING_STATUS.md)
 
+## Reuse a reference index
+
+Use `PolishingIndex` to build a reference once and align several samples against it. Select `Bwa` for the upstream-compatible backend, or enable `modern-aligners` for `BwaMem2` and `Minibwa`. Each alignment takes a thread budget and accepts single-end, two-file paired, or interlaced reads.
+
+```rust,ignore
+use std::{io, path::Path};
+use spades_core::projects::corrector::{
+    config_struct::PolishingAligner,
+    polishing_index::{PolishingIndex, ReadFiles},
+};
+
+fn map_samples() -> io::Result<()> {
+    let mut reference = PolishingIndex::build(
+        PolishingAligner::Bwa,
+        Path::new("reference.fa"),
+        8,
+    )?;
+    for (first, second, sam) in [
+        ("a_1.fq.gz", "a_2.fq.gz", "a.sam"),
+        ("b_1.fq.gz", "b_2.fq.gz", "b.sam"),
+    ] {
+        let reads = ReadFiles::Paired {
+            left: Path::new(first),
+            right: Path::new(second),
+        };
+        reference.map(reads, 8, Path::new(sam))?;
+    }
+    Ok(())
+}
+```
+
+The handle supports sequential jobs. Post-assembly polishing builds one index for each assembly reference and uses it across that reference's read libraries. The adapter writes SAM to a file, and BWA-MEM2 uses private scratch storage for index construction. Some aligner diagnostics still go to the host's stderr.
+
 ## Scratch and output storage
 
 `assemble` and `assemble_into` require no output directory. Final records are returned or delivered directly. A multi-k run keeps the simplified contigs in memory for handoff to the next iteration. A caller that wants files can use the existing file-output adapter or serialize records from the sink. A later API can expose the final graph as an opt-in typed view over its existing storage, with GFA export to any `io::Write`.

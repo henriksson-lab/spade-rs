@@ -12,6 +12,7 @@ use std::{
 use clap::{
     Arg, ArgAction, ArgMatches, Command, error::ErrorKind, parser::ValueSource, value_parser,
 };
+use spades_core::projects::corrector::config_struct::PolishingAligner;
 use spades_core::{
     common::{
         library::library_fwd::{LibraryOrientation, LibraryType},
@@ -346,8 +347,13 @@ fn make_command(show_hidden: bool, restored: bool) -> Command {
             "Grid time limit (default 1:00:00)",
         ))
         .arg(flag("grid-profile", "Profile MPI processes").hide(!show_hidden))
-        .arg(flag("grid-valgrind", "Run MPI processes under Valgrind").hide(!show_hidden))
-        .arg(flag("grid-coredump", "Enable MPI core dumps").hide(!show_hidden));
+        .arg(flag("grid-coredump", "Enable MPI core dumps").hide(!show_hidden))
+        .arg(
+            Arg::new("polishing-aligner")
+                .long("polishing-aligner")
+                .value_parser(["bwa", "bwa-mem2", "minibwa"])
+                .help("Aligner for post-assembly mismatch correction (default: bwa)"),
+        );
 
     let cmd = toggle(
         cmd,
@@ -564,7 +570,10 @@ pub(crate) fn parse_saved_args(
     output_dir: &Path,
 ) -> ParseResult<WorkflowOptions> {
     let alias = args.first().and_then(|program| mode_from_program(program));
-    let matches = make_command(false, true).try_get_matches_from(args.iter().cloned())?;
+    let matches = make_command(false, true)
+        // Older params.txt files can contain the removed debugging flag.
+        .arg(flag("grid-valgrind", "").hide(true))
+        .try_get_matches_from(args.iter().cloned())?;
     let options = normalize(&matches, alias, Some(output_dir))?;
     if options.resume != ResumeMode::Fresh {
         return Err(error(
@@ -857,6 +866,9 @@ fn normalize(
         PipelineSelection::All
     };
     validate_mode(mode, stages, &correction, &assembly)?;
+    if resume == ResumeMode::Fresh {
+        validate_polishing_aligner(stages, &correction)?;
+    }
     let events = input_events(matches)?;
     let dataset = if processed_dataset {
         explicit_path(matches, "dataset")?
@@ -971,6 +983,14 @@ fn correction_options(matches: &ArgMatches, restored: bool) -> ParseResult<Corre
         phred_offset,
         disable_gzip_output: bool_override(matches, "disable-gzip-output"),
         careful,
+        polishing_aligner: last::<String>(matches, "polishing-aligner").map(|name| {
+            match name.as_str() {
+                "bwa" => PolishingAligner::Bwa,
+                "bwa-mem2" => PolishingAligner::BwaMem2,
+                "minibwa" => PolishingAligner::Minibwa,
+                _ => unreachable!("polishing aligner validated by clap"),
+            }
+        }),
         mismatch_correction: if restored {
             correction.or(careful)
         } else {
@@ -1072,7 +1092,6 @@ fn execution_options(
             extra: last(matches, "grid-extra"),
             wait: optional_flag(matches, "grid-wait"),
             profile: optional_flag(matches, "grid-profile"),
-            valgrind: optional_flag(matches, "grid-valgrind"),
             coredump: optional_flag(matches, "grid-coredump"),
         },
     })
@@ -1105,6 +1124,22 @@ pub(crate) fn validate_mode(
     {
         return Err(error(
             "--cov-cutoff is incompatible with metagenomic assembly",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_polishing_aligner(
+    stages: PipelineSelection,
+    correction: &CorrectionOptions,
+) -> ParseResult<()> {
+    let enabled = correction
+        .mismatch_correction
+        .or(correction.careful)
+        .unwrap_or_default();
+    if correction.polishing_aligner.is_some() && (!enabled || !stages.assemble()) {
+        return Err(error(
+            "--polishing-aligner requires post-assembly mismatch correction",
         ));
     }
     Ok(())

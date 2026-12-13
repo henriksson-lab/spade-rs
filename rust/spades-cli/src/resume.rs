@@ -24,7 +24,7 @@ use spades_core::{
 
 use crate::options_parser::{
     ParseResult, VERSION, error, parse_from_with_status, parse_saved_args, validate_mode,
-    validate_stage,
+    validate_polishing_aligner, validate_stage,
 };
 
 pub struct ResolvedInvocation {
@@ -83,6 +83,7 @@ pub fn resolve_from_with_status(
         &resolved.correction,
         &resolved.assembly,
     )?;
+    validate_polishing_aligner(resolved.stages, &resolved.correction)?;
     validate_stage(
         resolved.stop_after.as_ref(),
         resolved.stages,
@@ -184,6 +185,7 @@ fn apply_restart_overrides(resolved: &mut WorkflowOptions, request: &WorkflowOpt
         disable_gzip_output,
         careful,
         mismatch_correction,
+        polishing_aligner,
     );
     update_options!(
         resolved.assembly,
@@ -223,7 +225,6 @@ fn apply_restart_overrides(resolved: &mut WorkflowOptions, request: &WorkflowOpt
         extra,
         wait,
         profile,
-        valgrind,
         coredump,
     );
 }
@@ -298,6 +299,11 @@ fn normalized_argv(program: &str, options: &WorkflowOptions) -> ParseResult<Vec<
         correction.disable_gzip_output,
     );
     push_toggle(&mut argv, "careful", correction.careful);
+    push_optional(
+        &mut argv,
+        "polishing-aligner",
+        correction.polishing_aligner.map(|aligner| aligner.as_str()),
+    );
     push_toggle(
         &mut argv,
         "mismatch-correction",
@@ -378,7 +384,6 @@ fn normalized_argv(program: &str, options: &WorkflowOptions) -> ParseResult<Vec<
     push_optional(&mut argv, "grid-nnodes", grid.nodes);
     push_flag(&mut argv, "grid-wait", grid.wait);
     push_flag(&mut argv, "grid-profile", grid.profile);
-    push_flag(&mut argv, "grid-valgrind", grid.valgrind);
     push_flag(&mut argv, "grid-coredump", grid.coredump);
     if argv.iter().any(|arg| arg.contains(['\n', '\r', '\t'])) {
         return Err(error(

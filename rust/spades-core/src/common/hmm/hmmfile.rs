@@ -3,299 +3,170 @@
 // All Rights Reserved. See upstream LICENSE for details.
 
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, CString},
     fs::File,
-    io::{self, Write},
-    marker::PhantomData,
+    io::{self, Read},
     path::Path,
-    ptr::{self, NonNull},
-    slice,
-    sync::Once,
 };
 
-use flate2::bufread::MultiGzDecoder;
-use tempfile::NamedTempFile;
-
-unsafe extern "C" {
-    fn spades_hmmer_logsum_scope_new() -> *mut c_void;
-    fn spades_hmmer_logsum_scope_drop(scope: *mut c_void);
-    fn spades_hmmer_logsum_scope_swap(scope: *mut c_void) -> *mut c_void;
-    fn spades_hmmer_init() -> c_int;
-    fn spades_hmmer_is_eof(status: c_int) -> c_int;
-    fn spades_hmmer_is_not_found(status: c_int) -> c_int;
-    fn spades_hmm_open(filename: *const c_char, file: *mut *mut c_void) -> c_int;
-    fn spades_hmm_close(file: *mut c_void);
-    fn spades_hmm_read(file: *mut c_void, output: *mut *mut c_void) -> c_int;
-    fn spades_hmm_drop(model: *mut c_void);
-    fn spades_hmm_name(model: *const c_void) -> *const c_char;
-    fn spades_hmm_accession(model: *const c_void) -> *const c_char;
-    fn spades_hmm_description(model: *const c_void) -> *const c_char;
-    fn spades_hmm_length(model: *const c_void) -> c_int;
-    fn spades_hmm_is_amino(model: *const c_void) -> c_int;
-    fn spades_hmm_ga_cutoff(model: *const c_void, local: c_int) -> f32;
-    fn spades_hmm_consensus(model: *const c_void) -> *const c_char;
-    fn spades_hmm_alphabet_size(model: *const c_void) -> c_int;
-    fn spades_hmm_alphabet_input_map(model: *const c_void) -> *const [u8; 128];
-    fn spades_hmm_transitions(model: *const c_void, node: usize) -> *const [f32; 7];
-    fn spades_hmm_match_emissions(model: *const c_void, node: usize) -> *const f32;
-    fn spades_hmm_insert_emissions(model: *const c_void, node: usize) -> *const f32;
-    fn spades_hmm_amino_frequencies(frequencies: *mut f32) -> c_int;
-    fn spades_hmm_builder_new(
-        amino: c_int,
-        score: *const c_char,
-        open: f64,
-        extend: f64,
-        output: *mut *mut c_void,
-    ) -> c_int;
-    fn spades_hmm_builder_drop(builder: *mut c_void);
-    fn spades_hmm_fasta_open(filename: *const c_char, output: *mut *mut c_void) -> c_int;
-    fn spades_hmm_fasta_close(file: *mut c_void);
-    fn spades_hmm_fasta_read(
-        file: *mut c_void,
-        builder: *const c_void,
-        output: *mut *mut c_void,
-    ) -> c_int;
-    fn spades_hmm_sequence_drop(sequence: *mut c_void);
-    fn spades_hmm_sequence_set_name(sequence: *mut c_void, name: *const c_char) -> c_int;
-    fn spades_hmm_sequence_name(sequence: *const c_void) -> *const c_char;
-    fn spades_hmm_sequence_length(sequence: *const c_void) -> i64;
-    fn spades_hmm_build_sequence(
-        builder: *mut c_void,
-        sequence: *mut c_void,
-        output: *mut *mut c_void,
-    ) -> c_int;
-    fn spades_hmm_build_string(
-        builder: *mut c_void,
-        name: *const c_char,
-        data: *const c_char,
-        description: *const c_char,
-        output: *mut *mut c_void,
-    ) -> c_int;
-}
+use hmmer_pure_rs::{
+    Alphabet as HmmerAlphabet, Hmm as HmmerModel, Sequence, SequenceModelBuilder, SequenceScoring,
+    alphabet::{AlphabetType, DSQ_ILLEGAL, DSQ_SENTINEL},
+    bg::AMINO_FREQUENCIES,
+    errors::HmmerError,
+    hmm::{P7_GA1, P7_GA2},
+    hmmfile::HmmReader,
+    logsum::{LogsumScope, p7_flogsuminit},
+    pressed::pressed_h3m_path,
+    sequence::{SeqFile, SeqFileErrorKind, SequenceFormat},
+    sequence_query::ScoreMatrixSource,
+    ssi::{path_with_appended_suffix, read_ssi_path},
+    util::simd_env,
+};
 
 pub(super) fn initialize() {
-    static INITIALIZE: Once = Once::new();
-    INITIALIZE.call_once(|| {
-        // SAFETY: Initialization serializes the native process-global log-sum table.
-        assert_eq!(unsafe { spades_hmmer_init() }, 0);
-    });
+    simd_env::scoped(p7_flogsuminit);
 }
 
-/// Tracks HMMER's native initialization order within a PathRacer invocation.
-///
-/// Native code uses the same lookup table for all runs. The scope isolates the
-/// initial zero-table behavior from other users of HMMER in the same process.
-pub(crate) struct HmmerLogsumScope(NonNull<c_void>);
-
-// SAFETY: The native scope's state is atomic. Each attached thread restores
-// its previous scope before releasing its borrow.
-unsafe impl Send for HmmerLogsumScope {}
-unsafe impl Sync for HmmerLogsumScope {}
+/// Preserve the initialization order of the native PathRacer invocation
+/// independently of any other HMMER clients in the same process.
+pub(crate) struct HmmerLogsumScope(LogsumScope);
 
 impl HmmerLogsumScope {
     pub(crate) fn new() -> io::Result<Self> {
-        // SAFETY: The native constructor requires no input.
-        NonNull::new(unsafe { spades_hmmer_logsum_scope_new() })
-            .map(Self)
-            .ok_or_else(|| io::Error::other("allocating HMMER scope"))
+        Ok(Self(LogsumScope::new()))
     }
 
     pub(crate) fn scoped<T>(&self, run: impl FnOnce() -> T) -> T {
-        struct Reset(*mut c_void);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                // SAFETY: An enclosing scope outlives this call and its reset.
-                unsafe { spades_hmmer_logsum_scope_swap(self.0) };
-            }
+        simd_env::scoped(|| self.0.scoped(run))
+    }
+}
+
+pub(super) fn failure(error: HmmerError, operation: &str) -> io::Error {
+    let kind = match &error {
+        HmmerError::Io(error) => error.kind(),
+        HmmerError::NotFound(_) => io::ErrorKind::NotFound,
+        HmmerError::SeqFile(error) if error.kind == SeqFileErrorKind::NotFound => {
+            io::ErrorKind::NotFound
         }
-        // SAFETY: This thread uses the scope only while it is borrowed.
-        let _reset = Reset(unsafe { spades_hmmer_logsum_scope_swap(self.0.as_ptr()) });
-        run()
-    }
-}
-
-impl Drop for HmmerLogsumScope {
-    fn drop(&mut self) {
-        // SAFETY: The owner has no remaining attached borrows.
-        unsafe { spades_hmmer_logsum_scope_drop(self.0.as_ptr()) };
-    }
-}
-
-pub(super) fn check_status(status: c_int, operation: &str) -> io::Result<()> {
-    if status == 0 {
-        return Ok(());
-    }
-    // SAFETY: This compares a value to the constant from the linked Easel build.
-    let kind = if unsafe { spades_hmmer_is_not_found(status) } != 0 {
-        io::ErrorKind::NotFound
-    } else {
-        io::ErrorKind::InvalidData
+        HmmerError::Alloc => io::ErrorKind::OutOfMemory,
+        _ => io::ErrorKind::InvalidData,
     };
-    Err(io::Error::new(
-        kind,
-        format!("{operation} failed with HMMER status {status}"),
-    ))
-}
-
-fn is_eof(status: c_int) -> bool {
-    // SAFETY: This compares a value to the constant from the linked Easel build.
-    unsafe { spades_hmmer_is_eof(status) != 0 }
-}
-
-pub(super) fn handle(
-    status: c_int,
-    ptr: *mut c_void,
-    operation: &str,
-) -> io::Result<NonNull<c_void>> {
-    check_status(status, operation)?;
-    NonNull::new(ptr).ok_or_else(|| io::Error::other(format!("{operation} returned no handle")))
+    io::Error::new(kind, format!("{operation}: {error}"))
 }
 
 pub(super) fn cstring(data: impl Into<Vec<u8>>) -> io::Result<CString> {
     CString::new(data).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-struct InputPath {
-    path: CString,
-    _expanded: Option<NamedTempFile>,
-}
-
-impl InputPath {
-    fn new(path: &Path) -> io::Result<Self> {
-        let expanded = if path.extension().is_some_and(|ext| ext == "gz") {
-            // Easel's gzip path is shell-based. Read compression here so every
-            // input pathname is passed to the native library as file data.
-            let file = File::open(path)?;
-            let mut reader = MultiGzDecoder::new(io::BufReader::new(file));
-            let mut temporary = NamedTempFile::new()?;
-            io::copy(&mut reader, &mut temporary)?;
-            temporary.flush()?;
-            Some(temporary)
-        } else {
-            None
-        };
-        let expanded_path = expanded.as_ref().map_or(path, NamedTempFile::path);
-        Ok(Self {
-            path: cstring(expanded_path.as_os_str().as_encoded_bytes().to_vec())?,
-            _expanded: expanded,
-        })
-    }
-}
-
-/// A model and its privately owned alphabet.
+/// A model, its alphabet, and the C string metadata exposed by the SPAdes API.
 pub struct Hmm {
-    ptr: NonNull<c_void>,
+    pub(super) model: HmmerModel,
+    pub(super) alphabet: HmmerAlphabet,
+    name: CString,
+    description: Option<CString>,
+    accession: Option<CString>,
+    consensus: Option<CString>,
 }
-
-// SAFETY: Ownership is transferred with the model and its private alphabet.
-// Searches only borrow a model and have their own mutable pipeline and profiles.
-unsafe impl Send for Hmm {}
 
 impl Hmm {
-    pub(super) fn as_ptr(&self) -> *const c_void {
-        self.ptr.as_ptr()
+    fn new(model: HmmerModel) -> io::Result<Self> {
+        let mut alphabet = HmmerAlphabet::new(model.abc_type)
+            .map_err(|error| failure(error, "creating model alphabet"))?;
+        // Easel's raw alphabet does not ignore input whitespace. The FASTA
+        // reader applies its own format-specific whitespace handling.
+        for &byte in b" \t\r\n" {
+            alphabet.inmap[usize::from(byte)] = DSQ_ILLEGAL;
+        }
+        let name = cstring(model.name.as_bytes())?;
+        let description = model
+            .desc
+            .as_ref()
+            .map(|value| cstring(value.as_bytes()))
+            .transpose()?;
+        let accession = model
+            .acc
+            .as_ref()
+            .map(|value| cstring(value.as_bytes()))
+            .transpose()?;
+        // HMMER stores this annotation one-based, with room for a trailing NUL.
+        let consensus = model
+            .consensus
+            .as_ref()
+            .map(|value| {
+                let residues = value.get(1..=model.m).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "short HMM consensus")
+                })?;
+                cstring(residues)
+            })
+            .transpose()?;
+        Ok(Self {
+            model,
+            alphabet,
+            name,
+            description,
+            accession,
+            consensus,
+        })
     }
 
     pub fn length(&self) -> usize {
-        // SAFETY: The native handle is owned for the duration of this call.
-        unsafe { spades_hmm_length(self.as_ptr()) as usize }
+        self.model.m
     }
 
     pub fn name(&self) -> &CStr {
-        // SAFETY: The name is a NUL-terminated string stored in the owned model.
-        unsafe { CStr::from_ptr(spades_hmm_name(self.as_ptr())) }
+        &self.name
     }
 
     pub fn desc(&self) -> Option<&CStr> {
-        // SAFETY: A present description is stored in the owned model.
-        let ptr = unsafe { spades_hmm_description(self.as_ptr()) };
-        (!ptr.is_null()).then(|| {
-            // SAFETY: The preceding check ensured there is a NUL-terminated description.
-            unsafe { CStr::from_ptr(ptr) }
-        })
+        self.description.as_deref()
     }
 
     pub fn acc(&self) -> Option<&CStr> {
-        // SAFETY: A present accession is stored in the owned model.
-        let ptr = unsafe { spades_hmm_accession(self.as_ptr()) };
-        (!ptr.is_null()).then(|| {
-            // SAFETY: The preceding check ensured there is a NUL-terminated accession.
-            unsafe { CStr::from_ptr(ptr) }
-        })
+        self.accession.as_deref()
     }
 
     pub fn is_amino(&self) -> bool {
-        // SAFETY: The owned model also owns its alphabet.
-        unsafe { spades_hmm_is_amino(self.as_ptr()) != 0 }
+        self.alphabet.abc_type == AlphabetType::Amino
     }
 
     pub fn consensus(&self) -> Option<&CStr> {
-        // SAFETY: The consensus, when present, is NUL-terminated and lives with the model.
-        let pointer = unsafe { spades_hmm_consensus(self.as_ptr()) };
-        (!pointer.is_null()).then(|| {
-            // SAFETY: The preceding check ensured there is a consensus string.
-            unsafe { CStr::from_ptr(pointer) }
-        })
+        self.consensus.as_deref()
     }
 
     /// Returns HMMER's GA2 cutoff for local alignment or GA1 for global alignment.
     pub fn ga_cutoff(&self, local: bool) -> f32 {
-        // SAFETY: The native handle owns the fixed cutoff array.
-        unsafe { spades_hmm_ga_cutoff(self.as_ptr(), c_int::from(local)) }
+        self.model.cutoff[if local { P7_GA2 } else { P7_GA1 }]
     }
 
     pub fn alphabet_size(&self) -> usize {
-        // SAFETY: The native handle owns the alphabet data.
-        unsafe { spades_hmm_alphabet_size(self.as_ptr()) as usize }
+        self.alphabet.k
     }
 
     pub fn alphabet_input_map(&self) -> &[u8; 128] {
-        // SAFETY: The existing alphabet stores an initialized 128-entry input map.
-        unsafe { &*spades_hmm_alphabet_input_map(self.as_ptr()) }
+        &self.alphabet.inmap
     }
 
     /// Returns MM, MI, MD, IM, II, DM, and DD transition probabilities.
     pub fn transitions(&self, node: usize) -> &[f32; 7] {
-        assert!(node <= self.length());
-        // SAFETY: The checked node has seven initialized transition probabilities.
-        unsafe { &*spades_hmm_transitions(self.as_ptr(), node) }
+        &self.model.t[node]
     }
 
     pub fn match_emissions(&self, node: usize) -> &[f32] {
-        assert!(node <= self.length());
-        let size = self.alphabet_size();
-        // SAFETY: Each valid node stores one match emission per canonical symbol.
-        unsafe { slice::from_raw_parts(spades_hmm_match_emissions(self.as_ptr(), node), size) }
+        &self.model.mat[node]
     }
 
     pub fn insert_emissions(&self, node: usize) -> &[f32] {
-        assert!(node <= self.length());
-        let size = self.alphabet_size();
-        // SAFETY: Each valid node stores one insert emission per canonical symbol.
-        unsafe { slice::from_raw_parts(spades_hmm_insert_emissions(self.as_ptr(), node), size) }
+        &self.model.ins[node]
     }
 }
 
 pub fn amino_frequencies() -> [f32; 20] {
-    let mut frequencies = [0.0; 20];
-    // SAFETY: HMMER writes 20 amino acid background frequencies into the array.
-    assert_eq!(
-        unsafe { spades_hmm_amino_frequencies(frequencies.as_mut_ptr()) },
-        0
-    );
-    frequencies
-}
-
-impl Drop for Hmm {
-    fn drop(&mut self) {
-        // SAFETY: There is one owner of this handle.
-        unsafe { spades_hmm_drop(self.ptr.as_ptr()) };
-    }
+    AMINO_FREQUENCIES
 }
 
 pub struct HmmFile {
-    ptr: NonNull<c_void>,
-    _source: InputPath,
+    source: HmmReader<'static>,
 }
 
 pub fn open_file(path: &Path) -> io::Result<HmmFile> {
@@ -305,38 +176,39 @@ pub fn open_file(path: &Path) -> io::Result<HmmFile> {
 
 // Upstream PathRacer leaves HMMER initialization to its native algorithms.
 pub(crate) fn open_file_for_pathracer(path: &Path) -> io::Result<HmmFile> {
-    let source = InputPath::new(path)?;
-    let mut file = ptr::null_mut();
-    // SAFETY: The path is NUL-terminated and the out-parameter is writable.
-    let status = unsafe { spades_hmm_open(source.path.as_ptr(), &mut file) };
-    let ptr = handle(
-        status,
-        file,
-        &format!("opening HMM file {}", path.display()),
-    )?;
+    let input: Box<dyn Read> = if path == Path::new("-") {
+        Box::new(io::stdin())
+    } else {
+        let pressed_path = pressed_h3m_path(path);
+        if path.extension().is_none_or(|ext| ext != "gz") {
+            if let Ok(pressed) = File::open(pressed_path) {
+                for extension in [".h3f", ".h3p"] {
+                    File::open(path_with_appended_suffix(path, extension))?;
+                }
+                read_ssi_path(&path_with_appended_suffix(path, ".h3i"))
+                    .map_err(|error| failure(error, "opening pressed HMM index"))?;
+                Box::new(pressed)
+            } else {
+                Box::new(File::open(path)?)
+            }
+        } else {
+            Box::new(File::open(path)?)
+        }
+    };
+    let source = HmmReader::new(input)
+        .map_err(|error| failure(error, &format!("opening HMM file {}", path.display())))?;
     Ok(HmmFile {
-        ptr,
-        _source: source,
+        source: source.allow_mixed_alphabets(true).allow_hmmer2(true),
     })
 }
 
 impl HmmFile {
     pub fn read(&mut self) -> io::Result<Option<Hmm>> {
-        let mut model = ptr::null_mut();
-        // SAFETY: The file handle is valid, exclusive, and owned by self.
-        let status = unsafe { spades_hmm_read(self.ptr.as_ptr(), &mut model) };
-        if is_eof(status) {
-            return Ok(None);
-        }
-        let ptr = handle(status, model, "reading HMM model")?;
-        Ok(Some(Hmm { ptr }))
-    }
-}
-
-impl Drop for HmmFile {
-    fn drop(&mut self) {
-        // SAFETY: Close the native handle before dropping its source.
-        unsafe { spades_hmm_close(self.ptr.as_ptr()) };
+        self.source
+            .read()
+            .map_err(|error| failure(error, "reading HMM model"))?
+            .map(Hmm::new)
+            .transpose()
     }
 }
 
@@ -362,24 +234,24 @@ pub enum ScoreSystem {
 }
 
 impl ScoreSystem {
-    fn score_name(self, alphabet: Alphabet) -> &'static CStr {
+    fn score_name(self, alphabet: Alphabet) -> &'static str {
         match self {
-            Self::Default if alphabet == Alphabet::Dna => c"DNA1",
-            Self::Default | Self::Blosum62 => c"BLOSUM62",
-            Self::Pam30 => c"PAM30",
-            Self::Pam70 => c"PAM70",
-            Self::Pam120 => c"PAM120",
-            Self::Pam240 => c"PAM240",
-            Self::Blosum45 => c"BLOSUM45",
-            Self::Blosum50 => c"BLOSUM50",
-            Self::Blosum80 => c"BLOSUM80",
-            Self::Blosum90 => c"BLOSUM90",
+            Self::Default if alphabet == Alphabet::Dna => "DNA1",
+            Self::Default | Self::Blosum62 => "BLOSUM62",
+            Self::Pam30 => "PAM30",
+            Self::Pam70 => "PAM70",
+            Self::Pam120 => "PAM120",
+            Self::Pam240 => "PAM240",
+            Self::Blosum45 => "BLOSUM45",
+            Self::Blosum50 => "BLOSUM50",
+            Self::Blosum80 => "BLOSUM80",
+            Self::Blosum90 => "BLOSUM90",
         }
     }
 }
 
 pub struct HmmSequenceBuilder {
-    ptr: NonNull<c_void>,
+    builder: SequenceModelBuilder,
 }
 
 impl HmmSequenceBuilder {
@@ -394,20 +266,20 @@ impl HmmSequenceBuilder {
         popen: f64,
         pext: f64,
     ) -> io::Result<Self> {
-        let mut builder = ptr::null_mut();
-        // SAFETY: The score name is NUL-terminated and the out-parameter is writable.
-        let status = unsafe {
-            spades_hmm_builder_new(
-                c_int::from(alphabet == Alphabet::Amino),
-                score.score_name(alphabet).as_ptr(),
-                popen,
-                pext,
-                &mut builder,
-            )
+        let mut scoring = match alphabet {
+            Alphabet::Dna => SequenceScoring::nucleotide(),
+            Alphabet::Amino => SequenceScoring::protein(),
         };
-        Ok(Self {
-            ptr: handle(status, builder, "creating model builder")?,
-        })
+        scoring.matrix = ScoreMatrixSource::Builtin(score.score_name(alphabet).into());
+        scoring.popen = popen;
+        scoring.pextend = pext;
+        let alphabet = match alphabet {
+            Alphabet::Dna => AlphabetType::Dna,
+            Alphabet::Amino => AlphabetType::Amino,
+        };
+        let builder = SequenceModelBuilder::new(alphabet, &scoring, 42)
+            .map_err(|error| failure(error, "creating model builder"))?;
+        Ok(Self { builder })
     }
 
     pub fn from_string(
@@ -416,65 +288,65 @@ impl HmmSequenceBuilder {
         sequence: &CStr,
         desc: Option<&CStr>,
     ) -> io::Result<Hmm> {
-        let mut model = ptr::null_mut();
-        let desc = desc.map_or(ptr::null(), CStr::as_ptr);
-        // SAFETY: The builder remains live, and strings are NUL-terminated.
-        let status = unsafe {
-            spades_hmm_build_string(
-                self.ptr.as_ptr(),
-                name.as_ptr(),
-                sequence.as_ptr(),
-                desc,
-                &mut model,
-            )
-        };
-        Ok(Hmm {
-            ptr: handle(status, model, "building a sequence model")?,
-        })
+        let sequence = digitize(name, sequence, desc, self.builder.alphabet())?;
+        self.build(&sequence)
     }
 
     pub fn from_sequence(&self, sequence: &mut DigitalSequence<'_>) -> io::Result<Hmm> {
-        assert_eq!(
-            self.ptr, sequence.builder,
+        assert!(
+            std::ptr::eq(self, sequence.builder),
             "sequence alphabet must match the builder"
         );
-        let mut model = ptr::null_mut();
-        // SAFETY: The builder and compatible digital sequence remain live.
-        let status = unsafe {
-            spades_hmm_build_sequence(self.ptr.as_ptr(), sequence.ptr.as_ptr(), &mut model)
-        };
-        Ok(Hmm {
-            ptr: handle(status, model, "building a digital sequence model")?,
-        })
+        self.build(&sequence.sequence)
+    }
+
+    fn build(&self, sequence: &Sequence) -> io::Result<Hmm> {
+        let hmm = simd_env::scoped(|| self.builder.build(sequence))
+            .map_err(|error| failure(error, "building a digital sequence model"))?;
+        Hmm::new(hmm)
     }
 }
 
-impl Drop for HmmSequenceBuilder {
-    fn drop(&mut self) {
-        // SAFETY: There is one owner of the handle and no outstanding digital sequence.
-        unsafe { spades_hmm_builder_drop(self.ptr.as_ptr()) };
+pub(super) fn digitize(
+    name: &CStr,
+    data: &CStr,
+    description: Option<&CStr>,
+    alphabet: &HmmerAlphabet,
+) -> io::Result<Sequence> {
+    let mut dsq = Vec::with_capacity(data.to_bytes().len() + 2);
+    dsq.push(DSQ_SENTINEL);
+    for &byte in data.to_bytes() {
+        let code = alphabet.digitize_symbol(byte);
+        if usize::from(code) < alphabet.kp {
+            dsq.push(code);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid HMMER residue 0x{byte:02x}"),
+            ));
+        }
     }
+    dsq.push(DSQ_SENTINEL);
+    let mut sequence = Sequence::from_digital(name.to_string_lossy(), dsq)
+        .map_err(|error| failure(error, "digitizing HMMER sequence"))?;
+    if let Some(description) = description {
+        sequence.desc = description.to_string_lossy().into_owned();
+    }
+    Ok(sequence)
 }
 
 pub struct FastaFile {
-    ptr: NonNull<c_void>,
-    _source: InputPath,
+    source: SeqFile<Box<dyn Read>>,
+    alphabet: Option<AlphabetType>,
 }
 
 impl FastaFile {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let source = InputPath::new(path)?;
-        let mut file = ptr::null_mut();
-        // SAFETY: The path is NUL-terminated and the out-parameter is writable.
-        let status = unsafe { spades_hmm_fasta_open(source.path.as_ptr(), &mut file) };
-        let ptr = handle(
-            status,
-            file,
-            &format!("opening query FASTA {}", path.display()),
-        )?;
+        let source = SeqFile::open(path, Some(SequenceFormat::Fasta))
+            .map_err(|error| failure(error, &format!("opening query FASTA {}", path.display())))?;
         Ok(Self {
-            ptr,
-            _source: source,
+            source,
+            alphabet: None,
         })
     }
 
@@ -482,57 +354,48 @@ impl FastaFile {
         &mut self,
         builder: &'b HmmSequenceBuilder,
     ) -> io::Result<Option<DigitalSequence<'b>>> {
-        let mut sequence = ptr::null_mut();
-        // SAFETY: The live builder supplies the alphabet for the sequence.
-        let status = unsafe {
-            spades_hmm_fasta_read(self.ptr.as_ptr(), builder.ptr.as_ptr(), &mut sequence)
-        };
-        if is_eof(status) {
+        let alphabet = builder.builder.alphabet();
+        if self.alphabet != Some(alphabet.abc_type) {
+            self.source
+                .set_digital(alphabet)
+                .map_err(|error| failure(error, "setting query FASTA alphabet"))?;
+            self.alphabet = Some(alphabet.abc_type);
+        }
+        let mut sequence = Sequence::new();
+        if !self
+            .source
+            .read(&mut sequence)
+            .map_err(|error| failure(error, "reading query FASTA"))?
+        {
             return Ok(None);
         }
-        let ptr = handle(status, sequence, "reading query FASTA")?;
+        let name = cstring(sequence.name.as_bytes())?;
         Ok(Some(DigitalSequence {
-            ptr,
-            builder: builder.ptr,
-            alphabet: PhantomData,
+            sequence,
+            builder,
+            name,
         }))
     }
 }
 
-impl Drop for FastaFile {
-    fn drop(&mut self) {
-        // SAFETY: Close the native handle before dropping its source.
-        unsafe { spades_hmm_fasta_close(self.ptr.as_ptr()) };
-    }
-}
-
 pub struct DigitalSequence<'a> {
-    ptr: NonNull<c_void>,
-    builder: NonNull<c_void>,
-    alphabet: PhantomData<&'a HmmSequenceBuilder>,
+    sequence: Sequence,
+    builder: &'a HmmSequenceBuilder,
+    name: CString,
 }
 
 impl DigitalSequence<'_> {
     pub fn name(&self) -> &CStr {
-        // SAFETY: The name is a NUL-terminated string owned by the live sequence.
-        unsafe { CStr::from_ptr(spades_hmm_sequence_name(self.ptr.as_ptr())) }
+        &self.name
     }
 
     pub fn set_name(&mut self, name: &CStr) -> io::Result<()> {
-        // SAFETY: The sequence is exclusively borrowed and Easel copies the name.
-        let status = unsafe { spades_hmm_sequence_set_name(self.ptr.as_ptr(), name.as_ptr()) };
-        check_status(status, "setting query sequence name")
+        self.name = name.to_owned();
+        self.sequence.name = name.to_string_lossy().into_owned();
+        Ok(())
     }
 
     pub fn length(&self) -> usize {
-        // SAFETY: The sequence is owned by self.
-        unsafe { spades_hmm_sequence_length(self.ptr.as_ptr()) as usize }
-    }
-}
-
-impl Drop for DigitalSequence<'_> {
-    fn drop(&mut self) {
-        // SAFETY: This value is the sole owner of the native sequence.
-        unsafe { spades_hmm_sequence_drop(self.ptr.as_ptr()) };
+        self.sequence.n
     }
 }

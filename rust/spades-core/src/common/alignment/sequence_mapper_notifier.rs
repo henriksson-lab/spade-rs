@@ -7,6 +7,8 @@ use std::io::{self, Read, Write};
 use std::sync::Mutex;
 use std::thread;
 
+use crate::common::utils::logger::workflow::inherit;
+
 use super::sequence_mapper_fwd::SequenceMapper;
 use crate::common::assembly_graph::core::graph_core::EdgeId;
 use crate::common::assembly_graph::paths::mapping_path::MappingPath;
@@ -231,24 +233,27 @@ impl<'a> SequenceMapperNotifier<'a> {
                     let (chunk, tail) = remaining.split_at_mut(length);
                     remaining = tail;
                     let merge_lock = &merge_lock;
-                    tasks.push(thread::Builder::new().spawn_scoped(scope, move || {
-                        for (stream_index, stream) in chunk {
-                            let mut size = 0;
-                            let mut read = R::default();
-                            while !stream.eof() {
-                                if size == Self::BUFFER_SIZE {
-                                    let _guard =
-                                        merge_lock.lock().expect("mapper merge lock poisoned");
-                                    self.notify_merge_buffer(lib_index, *stream_index);
-                                    size = 0;
+                    tasks.push(thread::Builder::new().spawn_scoped(
+                        scope,
+                        inherit(move || {
+                            for (stream_index, stream) in chunk {
+                                let mut size = 0;
+                                let mut read = R::default();
+                                while !stream.eof() {
+                                    if size == Self::BUFFER_SIZE {
+                                        let _guard =
+                                            merge_lock.lock().expect("mapper merge lock poisoned");
+                                        self.notify_merge_buffer(lib_index, *stream_index);
+                                        size = 0;
+                                    }
+                                    stream.read(&mut read)?;
+                                    size += 1;
+                                    read.notify_process_read(mapper, listeners, *stream_index);
                                 }
-                                stream.read(&mut read)?;
-                                size += 1;
-                                read.notify_process_read(mapper, listeners, *stream_index);
                             }
-                        }
-                        Ok::<_, io::Error>(())
-                    })?);
+                            Ok::<_, io::Error>(())
+                        }),
+                    )?);
                 }
                 let mut result = Ok(());
                 for task in tasks {

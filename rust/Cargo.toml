@@ -1,5 +1,6 @@
 [workspace]
-members = ["spades-core", "spades-cli"]
+members = ["boophf", "coverage-math", "edlib", "gqf", "spades-core", "spades-cli", "ssw"]
+exclude = ["vendor/hmmer-pure-rs"]
 resolver = "3"
 
 # The upstream default RelWithDebInfo build retains VERIFY assertions.

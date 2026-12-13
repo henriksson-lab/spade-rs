@@ -1,6 +1,8 @@
 // Copyright (c) 2023-2024 SPAdes team
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{ops::AddAssign, sync::OnceLock, thread};
 
 use super::hkmer::HKmer;

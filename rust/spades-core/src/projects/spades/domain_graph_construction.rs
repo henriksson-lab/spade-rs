@@ -2,6 +2,8 @@
 // Copyright (c) 2020-2022 Saint Petersburg State University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,

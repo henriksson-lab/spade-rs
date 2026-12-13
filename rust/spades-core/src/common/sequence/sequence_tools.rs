@@ -4,180 +4,21 @@
 // All Rights Reserved
 // See file LICENSE for details.
 
-use std::ffi::{CStr, c_char, c_int, c_uchar, c_uint};
-use std::{ptr, slice};
+use spades_edlib::{AlignConfig, AlignMode, AlignTask, edlib_align, edlib_alignment_to_cigar};
 
 use super::levenshtein;
 use super::nucl::nucl_complement;
 use super::sequence::{Sequence, SequenceBuilder};
 
-// Match the vendored SPAdes header, not a system Edlib installation. Its
-// SHW_EXTENDED mode adds an enum variant and an end_scores pointer in the result.
-const EDLIB_STATUS_OK: c_int = 0;
-const EDLIB_MODE_NW: c_uint = 0;
-const EDLIB_MODE_SHW: c_uint = 1;
-const EDLIB_MODE_SHW_EXTENDED: c_uint = 2;
-const EDLIB_TASK_DISTANCE: c_uint = 0;
-const EDLIB_TASK_PATH: c_uint = 2;
-const EDLIB_CIGAR_EXTENDED: c_uint = 1;
-
-#[repr(C)]
-struct EdlibEqualityPair {
-    first: c_char,
-    second: c_char,
-}
-
-#[repr(C)]
-struct EdlibAlignConfig {
-    k: c_int,
-    mode: c_uint,
-    task: c_uint,
-    additional_equalities: *mut EdlibEqualityPair,
-    additional_equalities_length: c_int,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EdlibAlignResult {
-    status: c_int,
-    edit_distance: c_int,
-    end_scores: *mut c_int,
-    end_locations: *mut c_int,
-    start_locations: *mut c_int,
-    num_locations: c_int,
-    alignment: *mut c_uchar,
-    alignment_length: c_int,
-    alphabet_length: c_int,
-}
-
-unsafe extern "C" {
-    #[link_name = "edlibNewAlignConfig"]
-    fn edlib_new_align_config(
-        k: c_int,
-        mode: c_uint,
-        task: c_uint,
-        additional_equalities: *mut EdlibEqualityPair,
-        additional_equalities_length: c_int,
-    ) -> EdlibAlignConfig;
-
-    #[link_name = "edlibAlign"]
-    fn edlib_align(
-        query: *const c_char,
-        query_length: c_int,
-        target: *const c_char,
-        target_length: c_int,
-        config: EdlibAlignConfig,
-    ) -> EdlibAlignResult;
-
-    #[link_name = "edlibFreeAlignResult"]
-    fn edlib_free_align_result(result: EdlibAlignResult);
-
-    #[link_name = "edlibAlignmentToCigar"]
-    fn edlib_alignment_to_cigar(
-        alignment: *const c_uchar,
-        alignment_len: c_int,
-        format: c_uint,
-    ) -> *mut c_char;
-}
-
-struct OwnedEdlibResult(EdlibAlignResult);
-
-impl OwnedEdlibResult {
-    fn align(query: &[u8], target: &[u8], max_score: i32, mode: c_uint) -> Option<Self> {
-        Self::align_with_task(query, target, max_score, mode, EDLIB_TASK_DISTANCE)
-    }
-
-    fn align_with_task(
-        query: &[u8],
-        target: &[u8],
-        max_score: i32,
-        mode: c_uint,
-        task: c_uint,
-    ) -> Option<Self> {
-        if query.is_empty() || target.is_empty() {
-            return None;
-        }
-        let query_length = c_int::try_from(query.len()).ok()?;
-        let target_length = c_int::try_from(target.len()).ok()?;
-
-        // SAFETY: Both pointers reference buffers of the lengths passed to Edlib.
-        // Edlib consumes them synchronously and the null pointer represents zero
-        // additional equality pairs. The build links the matching vendored ABI.
-        let result = unsafe {
-            let config = edlib_new_align_config(max_score, mode, task, ptr::null_mut(), 0);
-            edlib_align(
-                query.as_ptr().cast(),
-                query_length,
-                target.as_ptr().cast(),
-                target_length,
-                config,
-            )
-        };
-        Some(Self(result))
-    }
-
-    fn score(&self) -> Option<i32> {
-        (self.0.status == EDLIB_STATUS_OK && self.0.edit_distance >= 0)
-            .then_some(self.0.edit_distance)
-    }
-
-    fn end_locations(&self) -> &[i32] {
-        let len = self.0.num_locations;
-        if len <= 0 {
-            return &[];
-        }
-        assert!(!self.0.end_locations.is_null());
-        // SAFETY: On a successful result with locations, Edlib owns an array of
-        // num_locations ints. The borrow cannot outlive this result's cleanup.
-        unsafe { slice::from_raw_parts(self.0.end_locations, len as usize) }
-    }
-
-    /// Only call this for a successful SHW_EXTENDED result.
-    fn end_scores(&self) -> &[i32] {
-        let len = self.0.num_locations;
-        if len <= 0 {
-            return &[];
-        }
-        assert!(!self.0.end_scores.is_null());
-        // SAFETY: SHW_EXTENDED populates one score per location for successful
-        // results. The borrow cannot outlive this result's cleanup.
-        unsafe { slice::from_raw_parts(self.0.end_scores, len as usize) }
-    }
-}
-
-impl Drop for OwnedEdlibResult {
-    fn drop(&mut self) {
-        // SAFETY: The result comes from edlib_align and this wrapper is its
-        // only owner. Edlib frees each allocation with the matching allocator.
-        unsafe { edlib_free_align_result(self.0) }
-    }
-}
-
 /// Computes the extended CIGAR of an Edlib global alignment within `max_score`.
 pub fn global_alignment_cigar(query: &[u8], target: &[u8], max_score: i32) -> Option<String> {
-    let result = OwnedEdlibResult::align_with_task(
-        query,
-        target,
-        max_score,
-        EDLIB_MODE_NW,
-        EDLIB_TASK_PATH,
-    )?;
-    result.score()?;
-    // SAFETY: A successful path result owns this alignment until it is dropped.
-    // Edlib returns a separate nul-terminated CIGAR allocated with malloc.
-    unsafe {
-        let cigar = edlib_alignment_to_cigar(
-            result.0.alignment,
-            result.0.alignment_length,
-            EDLIB_CIGAR_EXTENDED,
-        );
-        if cigar.is_null() {
-            return None;
-        }
-        let value = CStr::from_ptr(cigar).to_str().ok().map(str::to_owned);
-        libc::free(cigar.cast());
-        value
-    }
+    let config = AlignConfig {
+        k: max_score,
+        mode: AlignMode::Nw,
+        task: AlignTask::Path,
+    };
+    let result = edlib_align(query, target, config).ok()?;
+    (result.edit_distance >= 0).then(|| edlib_alignment_to_cigar(&result.alignment))
 }
 
 pub fn reverse(s: &[u8]) -> Vec<u8> {
@@ -210,9 +51,15 @@ pub fn string_distance(a: &[u8], b: &[u8], mut max_score: i32) -> i32 {
         max_score = 2 * d;
     }
 
-    OwnedEdlibResult::align(a, b, max_score, EDLIB_MODE_NW)
-        .and_then(|result| result.score())
-        .unwrap_or(i32::MAX)
+    let config = AlignConfig {
+        k: max_score,
+        mode: AlignMode::Nw,
+        task: AlignTask::Distance,
+    };
+    edlib_align(a, b, config)
+        .ok()
+        .filter(|result| result.edit_distance >= 0)
+        .map_or(i32::MAX, |result| result.edit_distance)
 }
 
 pub fn shw_distance_extended(
@@ -243,19 +90,24 @@ pub fn shw_distance_extended(
     }
     debug_assert!(target_len > 0);
 
-    if let Some(result) = OwnedEdlibResult::align(query, target, max_score, EDLIB_MODE_SHW_EXTENDED)
-    {
-        if result.score().is_some() {
-            let end_locations = result.end_locations();
-            let end_scores = result.end_scores();
-            positions.reserve(end_locations.len().saturating_sub(positions.len()));
-            scores.reserve(end_locations.len().saturating_sub(scores.len()));
-            for (&end, &score) in end_locations.iter().zip(end_scores) {
-                if end >= 0 {
-                    positions.push(end);
-                    scores.push(score);
-                }
+    let config = AlignConfig {
+        k: max_score,
+        mode: AlignMode::ShwExtended,
+        task: AlignTask::Distance,
+    };
+    if let Ok(mut result) = edlib_align(query, target, config) {
+        // Edlib emits endpoints in order, including any negative padded ones first.
+        let first = result.end_locations.partition_point(|&end| end < 0);
+        if positions.capacity() == 0 && scores.capacity() == 0 {
+            if first != 0 {
+                result.end_locations.drain(..first);
+                result.end_scores.drain(..first);
             }
+            *positions = result.end_locations;
+            *scores = result.end_scores;
+        } else {
+            positions.extend_from_slice(&result.end_locations[first..]);
+            scores.extend_from_slice(&result.end_scores[first..]);
         }
     }
 }
@@ -263,16 +115,18 @@ pub fn shw_distance_extended(
 pub fn shw_distance(a: &[u8], b: &[u8], max_score: i32, end_pos: &mut i32) -> i32 {
     debug_assert!(!a.is_empty());
     debug_assert!(!b.is_empty());
-    let mut score = i32::MAX;
-    if let Some(result) = OwnedEdlibResult::align(a, b, max_score, EDLIB_MODE_SHW) {
-        if let Some(edit_distance) = result.score() {
-            if let Some(&first_end) = result.end_locations().first() {
-                score = edit_distance;
-                *end_pos = first_end;
-            }
+    let config = AlignConfig {
+        k: max_score,
+        mode: AlignMode::Shw,
+        task: AlignTask::Distance,
+    };
+    if let Ok(result) = edlib_align(a, b, config) {
+        if let Some(&first_end) = result.end_locations.first() {
+            *end_pos = first_end;
+            return result.edit_distance;
         }
     }
-    score
+    i32::MAX
 }
 
 pub fn merge_overlapping_sequences(

@@ -2,7 +2,6 @@
 // Copyright (c) 2019-2022 Saint Petersburg State University
 // All Rights Reserved. See upstream LICENSE for details.
 
-use std::ffi::{CString, c_char, c_int};
 use std::fmt;
 
 use crate::common::assembly_graph::core::graph_core::EdgeId;
@@ -10,24 +9,7 @@ use crate::common::assembly_graph::paths::bidirectional_path::PathGraph;
 use crate::common::sequence::range::Range;
 use crate::common::sequence::sequence::Sequence;
 
-#[repr(C)]
-#[derive(Default)]
-struct AlignmentResult {
-    query_begin: i32,
-    query_end: i32,
-    ref_begin: i32,
-    ref_end: i32,
-    matches: usize,
-}
-
-unsafe extern "C" {
-    fn spades_ssw_overlap(
-        query: *const c_char,
-        reference: *const c_char,
-        reference_length: c_int,
-        result: *mut AlignmentResult,
-    ) -> bool;
-}
+use crate::common::alignment::striped_smith_waterman::{Aligner, Alignment};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OverlapInfo {
@@ -78,38 +60,34 @@ impl SwOverlapAnalyzer {
         if first.empty() || second.empty() || first.size() > i32::MAX as usize {
             return OverlapInfo::default();
         }
-        let Ok(reference_length) = c_int::try_from(second.size()) else {
+        let reference = second.str();
+        let Ok(aligner) = Aligner::new(reference.as_bytes(), 1, 3, 4, 3) else {
             return OverlapInfo::default();
         };
-        let query = CString::new(first.str()).expect("packed query has no null base");
-        let reference = second.str();
-        let mut result = AlignmentResult::default();
-        // SAFETY: The query is NUL-terminated, the reference contains the
-        // supplied number of bases, and the result is a live C-layout value.
-        let aligned = unsafe {
-            spades_ssw_overlap(
-                query.as_ptr(),
-                reference.as_ptr().cast(),
-                reference_length,
-                &mut result,
-            )
-        };
-        if !aligned {
+        let mut result = Alignment::default();
+        if aligner.align(first.str().as_bytes(), &mut result).is_err() || result.score() == 0 {
             return OverlapInfo::default();
         }
-        if result.query_begin < 0
-            || result.query_end < result.query_begin
-            || result.query_end as usize >= first.size()
-            || result.ref_begin < 0
-            || result.ref_end < result.ref_begin
-            || result.ref_end as usize >= second.size()
+        let Some((query_begin, query_end, ref_begin, ref_end)) = result.positions() else {
+            return OverlapInfo::default();
+        };
+        if query_end < query_begin
+            || query_end >= first.size()
+            || ref_end < ref_begin
+            || ref_end >= second.size()
         {
             return OverlapInfo::default();
         }
+        let matches = result
+            .cigar()
+            .iter()
+            .filter(|&&entry| entry & 15 == 7)
+            .map(|&entry| (entry >> 4) as usize)
+            .sum();
         OverlapInfo::new(
-            Range::new(result.query_begin as usize, result.query_end as usize + 1),
-            Range::new(result.ref_begin as usize, result.ref_end as usize + 1),
-            result.matches,
+            Range::new(query_begin, query_end + 1),
+            Range::new(ref_begin, ref_end + 1),
+            matches,
         )
     }
 

@@ -4,15 +4,17 @@
 // All Rights Reserved. See upstream LICENSE for details.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{c_char, c_int};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::ops::Index;
 use std::path::Path;
-use std::ptr;
-use std::slice;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
+
+use spoars::{
+    align::{AlignmentEngine, AlignmentType, Scoring, SimdEngine},
+    graph::Graph as PoaGraph,
+};
 
 use crate::common::assembly_graph::graph_support::parallel_processing::ParallelChunks;
 
@@ -237,79 +239,35 @@ impl Serializer for GapStorage {
     }
 }
 
-unsafe extern "C" {
-    fn spades_spoa_consensus(
-        sequences: *const *const c_char,
-        lengths: *const usize,
-        count: usize,
-        scores: *const i8,
-        consensus: *mut *mut c_char,
-        coverage: *mut *mut u32,
-        length: *mut usize,
-    ) -> c_int;
-}
-
-struct NativeConsensus {
-    bases: *mut c_char,
-    coverage: *mut u32,
-    length: usize,
-}
-
-impl Drop for NativeConsensus {
-    fn drop(&mut self) {
-        // SAFETY: The bridge allocates each output with malloc or supplies a null pointer.
-        unsafe {
-            libc::free(self.bases.cast());
-            libc::free(self.coverage.cast());
-        }
-    }
-}
-
 pub fn spoa_consensus(gap_sequences: &[String], config: &PacbioProcessor) -> io::Result<String> {
-    let sequences: Vec<_> = gap_sequences
-        .iter()
-        .map(|sequence| sequence.as_ptr().cast())
-        .collect();
-    let lengths: Vec<_> = gap_sequences.iter().map(String::len).collect();
-    let scores = [
+    let invalid_input = |error| io::Error::new(io::ErrorKind::InvalidInput, error);
+    let scoring = Scoring::new(
         config.match_score,
         config.mismatch,
         config.gap_open,
         config.gap_extend,
         config.gap_open_second,
         config.gap_extend_second,
-    ];
-    let mut native = NativeConsensus {
-        bases: ptr::null_mut(),
-        coverage: ptr::null_mut(),
-        length: 0,
-    };
-    // SAFETY: Pointer and length arrays match, their strings and settings remain live,
-    // and the bridge initializes its three writable outputs before returning.
-    let status = unsafe {
-        spades_spoa_consensus(
-            sequences.as_ptr(),
-            lengths.as_ptr(),
-            sequences.len(),
-            scores.as_ptr(),
-            &mut native.bases,
-            &mut native.coverage,
-            &mut native.length,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::other(format!(
-            "SPOA consensus failed (status {status})"
-        )));
-    }
-    if native.length == 0 {
-        return Ok(String::new());
+    )
+    .map_err(invalid_input)?;
+    let mut engine = SimdEngine::new(AlignmentType::Global, scoring);
+    let mut graph = PoaGraph::new();
+    for sequence in gap_sequences {
+        if u32::try_from(sequence.len()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SPOA sequence is too long",
+            ));
+        }
+        let sequence = sequence.as_bytes();
+        let (alignment, _) = engine.align(sequence, &graph);
+        graph
+            .add_alignment_weight(&alignment, sequence, 1)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     }
 
-    // SAFETY: A successful nonempty result owns exactly length bases and coverages.
-    let bases = unsafe { slice::from_raw_parts(native.bases.cast::<u8>(), native.length) };
-    // SAFETY: The coverage pointer is an aligned malloc allocation of length u32 values.
-    let coverage = unsafe { slice::from_raw_parts(native.coverage, native.length) };
+    // Use unfiltered column coverage. SPAdes trims only the two ends.
+    let (mut consensus, coverage) = graph.generate_consensus_with_coverage(-1);
     let min_depth = gap_sequences.len() / 2;
     let Some(start) = coverage
         .iter()
@@ -321,8 +279,21 @@ pub fn spoa_consensus(gap_sequences: &[String], config: &PacbioProcessor) -> io:
         .iter()
         .rposition(|&depth| depth as usize >= min_depth)
         .expect("retained consensus");
-    String::from_utf8(bases[start..=end].to_vec())
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+
+    if consensus.is_ascii() {
+        consensus.truncate(end + 1);
+        consensus.drain(..start);
+        Ok(consensus)
+    } else {
+        // spoars maps each input byte to one character in its output.
+        let bases: Vec<_> = consensus
+            .chars()
+            .skip(start)
+            .take(end + 1 - start)
+            .map(|c| c as u8)
+            .collect();
+        String::from_utf8(bases).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
 }
 
 pub fn trivial_consensus(gap_sequences: &[String], max_length: usize) -> String {
@@ -625,6 +596,13 @@ impl<'a> MultiGapJoiner<'a> {
     }
 }
 
+struct PaddedGaps<'a> {
+    representative: &'a GapDescription,
+    left_trim: usize,
+    right_trim: usize,
+    variants: Vec<String>,
+}
+
 pub struct HybridGapCloser<'a, F> {
     storage: &'a GapStorage,
     min_weight: usize,
@@ -663,7 +641,6 @@ where
         right_trim: usize,
         variants: &[String],
     ) -> io::Result<GapDescription> {
-        let variants = &variants[..self.max_consensus_reads.min(variants.len())];
         let result = (self.consensus)(variants, &self.pb_config)?;
         Ok(GapDescription::with_filling(
             left,
@@ -674,7 +651,11 @@ where
         ))
     }
 
-    fn pad_gaps(&self, graph: &PositionGraph, gaps: &[GapDescription]) -> GapInfos {
+    fn pad_gaps<'g>(
+        &self,
+        graph: &PositionGraph,
+        gaps: &'g [GapDescription],
+    ) -> Option<PaddedGaps<'g>> {
         let long_seq_limit = self.pb_config.long_seq_limit;
         let short_count = gaps
             .iter()
@@ -682,40 +663,50 @@ where
             .count();
         let long_count = gaps.len() - short_count;
         let exclude_long = short_count >= self.min_weight && short_count > long_count;
+        let kept_count = if exclude_long {
+            short_count
+        } else {
+            gaps.len()
+        };
+        if kept_count < self.min_weight {
+            return None;
+        }
         let kept = || {
             gaps.iter()
                 .filter(|gap| !exclude_long || gap.filling_seq().size() <= long_seq_limit)
         };
+        let representative = kept().next()?;
+        // Reads beyond the consensus cap still determine the shared trim bounds.
         let (left_trim, right_trim) = kept().fold((0, 0), |(left, right), gap| {
             (left.max(gap.left_trim()), right.max(gap.right_trim()))
         });
 
         let k = graph.master().k() as usize;
-        kept()
-            .map(|gap| {
-                let left_len = graph.edge_length(gap.left()) + k;
-                let left = graph
-                    .edge_data(gap.left())
-                    .nucls()
-                    .subseq(left_len - left_trim, left_len - gap.left_trim())
-                    .str();
-                let right = graph
-                    .edge_data(gap.right())
-                    .nucls()
-                    .subseq(gap.right_trim(), right_trim)
-                    .str();
-                let mut bases = left;
-                bases.push_str(&gap.filling_seq().str());
-                bases.push_str(&right);
-                GapDescription::with_filling(
-                    gap.left(),
-                    gap.right(),
-                    Sequence::from_sequence(bases.as_bytes(), false),
-                    left_trim,
-                    right_trim,
-                )
-            })
-            .collect()
+        let variant_count = kept_count.min(self.max_consensus_reads);
+        let mut variants = Vec::with_capacity(variant_count);
+        for gap in kept().take(variant_count) {
+            let left_len = graph.edge_length(gap.left()) + k;
+            let left = graph
+                .edge_data(gap.left())
+                .nucls()
+                .subseq(left_len - left_trim, left_len - gap.left_trim());
+            let right = graph
+                .edge_data(gap.right())
+                .nucls()
+                .subseq(gap.right_trim(), right_trim);
+            let filling = gap.filling_seq();
+            let mut bases = String::with_capacity(left.size() + filling.size() + right.size());
+            left.append_ascii_to(&mut bases);
+            filling.append_ascii_to(&mut bases);
+            right.append_ascii_to(&mut bases);
+            variants.push(bases);
+        }
+        Some(PaddedGaps {
+            representative,
+            left_trim,
+            right_trim,
+            variants,
+        })
     }
 
     fn construct_consensus_for_pair(
@@ -724,18 +715,15 @@ where
         candidates: &[GapDescription],
     ) -> io::Result<GapDescription> {
         assert!(candidates.len() >= self.min_weight);
-        let padded = self.pad_gaps(graph, candidates);
-        if padded.len() < self.min_weight {
+        let Some(padded) = self.pad_gaps(graph, candidates) else {
             return Ok(GapDescription::default());
-        }
-        let variants: Vec<_> = padded.iter().map(|gap| gap.filling_seq().str()).collect();
-        let representative = &padded[0];
+        };
         self.construct_consensus_from_variants(
-            representative.left(),
-            representative.right(),
-            representative.left_trim(),
-            representative.right_trim(),
-            &variants,
+            padded.representative.left(),
+            padded.representative.right(),
+            padded.left_trim,
+            padded.right_trim,
+            &padded.variants,
         )
     }
 

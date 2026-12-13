@@ -1,0 +1,768 @@
+//! nhmmer/nhmmscan tabular outputs: --tblout, --dfamtblout, --aliscoresout.
+//!
+//! C: p7_tophits_TabularTargets (long-target branch), p7_tophits_TabularXfam
+//! (Dfam) and p7_tophits_AliScores (hmmer/src/p7_tophits.c). Moved verbatim
+//! from `subcmd/nhmmer.rs` (REFACTOR_PLAN.md Phase 1c).
+
+use crate::alphabet::Alphabet;
+use crate::output::fmt_evalue;
+use crate::profile::Profile;
+use crate::util::cmath::c_exp_f64;
+
+#[allow(unused_imports)]
+use super::*;
+
+/// Write C-nhmmer-style per-hit tabular output (`--tblout`).
+///
+/// Mirrors the `long_targets=TRUE` branch of `p7_tophits_TabularTargets` in
+/// `hmmer/src/p7_tophits.c:1610`. Emits the header trio, one row per reported
+/// hit (target/query name+acc, hmm/ali/env coords, seq length, strand,
+/// E-value, score, bias, description), then a footer block with program /
+/// version / query file / target file / option settings / cwd / date.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
+    f: &mut W,
+    qname: &str,
+    qacc: Option<&str>,
+    th: &crate::tophits::TopHits,
+    show_header: bool,
+    tail: Option<&TableTail>,
+    evalue_scale: f64,
+    length_header: &str,
+) -> std::io::Result<()> {
+    use crate::tophits::P7_IS_REPORTED;
+    // Column widths sized dynamically to mirror C p7_tophits.c:1612-1616:
+    //   tnamew = ESL_MAX(20, GetMaxNameLength)
+    //   qnamew = ESL_MAX(20, strlen(qname))
+    //   qaccw  = (qacc != NULL) ? ESL_MAX(10, strlen(qacc)) : 10
+    //   taccw  = ESL_MAX(10, GetMaxAccessionLength)
+    //   posw   = ESL_MAX(7, GetMaxPositionLength)   (long_targets always true here)
+    // All GetMax* helpers iterate over *all* hits (h->unsrt), not just reported.
+    let namew = th
+        .hits
+        .iter()
+        .map(|h| h.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(20);
+    let qw = qname.len().max(20);
+    let qaccw = qacc.map(|s| s.len()).unwrap_or(0).max(10);
+    let taccw = th
+        .hits
+        .iter()
+        .map(|h| h.acc.len())
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    // p7_tophits_GetMaxPositionLength: max decimal-digit length of iali/jali
+    // over hits with dcl[0].iali > 0, min 7.
+    let posw = th
+        .hits
+        .iter()
+        .filter_map(|h| h.dcl.first())
+        .filter(|d| d.iali > 0)
+        .map(|d| {
+            let a = d.iali.to_string().len();
+            let b = d.jali.to_string().len();
+            a.max(b)
+        })
+        .max()
+        .unwrap_or(0)
+        .max(7);
+
+    // Mirror C p7_tophits.c:1623: `#%-*s ...` where width=namew-1, value has
+    // leading space (` target name`). Net effect: `#` + 19-char field = 20.
+    if show_header {
+        // C p7_tophits.c:1623 long_targets header:
+        //   "#%-*s %-*s %-*s %-*s %s %s %*s %*s %*s %*s %*s %6s %9s %6s %5s  %s\n"
+        // widths: tnamew-1, taccw, qnamew, qaccw, then "hmmfrom"/"hmm to" plain,
+        // then posw x5, then %6s strand, %9s E-value, %6s score, %5s bias.
+        writeln!(
+            f,
+            "#{tname:<tnw$} {tacc:<taccw$} {qn:<qnw$} {qacc:<qaccw$} hmmfrom hmm to {af:>posw$} {at:>posw$} {ef:>posw$} {et:>posw$} {sl:>posw$} {strand:>6} {ev:>9} {sc:>6} {bi:>5}  description of target",
+            tname = " target name",
+            tacc = "accession",
+            qn = "query name",
+            qacc = "accession",
+            af = "alifrom",
+            at = " ali to",
+            ef = "envfrom",
+            et = " env to",
+            sl = length_header,
+            strand = "strand",
+            ev = "  E-value",
+            sc = " score",
+            bi = " bias",
+            tnw = namew - 1,
+            qnw = qw,
+            taccw = taccw,
+            qaccw = qaccw,
+            posw = posw,
+        )
+        ?;
+        // C p7_tophits.c:1626 long_targets dash line:
+        //   "#%*s %*s %*s %*s %s %s %*s %*s %*s %*s %*s %6s %9s %6s %5s %s\n"
+        // Right-justified (%*s) FIXED-LENGTH dash literals padded with spaces to
+        // the column width; NOT fill-character dashes. The literals are:
+        //   tnamew-1 -> 19 dashes, taccw -> 10, qnamew -> 20, qaccw -> 10,
+        //   hmmfrom/hmm to (%s) -> 7 each (plain), posw x5 -> 7 each,
+        //   %6s -> 6, %9s -> 9, %6s -> 6, %5s -> 5, %s -> 21.
+        writeln!(
+            f,
+            "#{tname:>tnw$} {tacc:>taccw$} {qn:>qnw$} {qacc:>qaccw$} ------- ------- {af:>posw$} {at:>posw$} {ef:>posw$} {et:>posw$} {sl:>posw$} {strand:>6} {ev:>9} {sc:>6} {bi:>5} ---------------------",
+            tname = "-------------------",
+            tacc = "----------",
+            qn = "--------------------",
+            qacc = "----------",
+            af = "-------",
+            at = "-------",
+            ef = "-------",
+            et = "-------",
+            sl = "-------",
+            strand = "------",
+            ev = "---------",
+            sc = "------",
+            bi = "-----",
+            tnw = namew - 1,
+            qnw = qw,
+            taccw = taccw,
+            qaccw = qaccw,
+            posw = posw,
+        )
+        ?;
+    }
+
+    for hit in &th.hits {
+        if hit.flags & P7_IS_REPORTED == 0 {
+            continue;
+        }
+        let best = match hit.dcl.first() {
+            Some(d) => d,
+            None => continue,
+        };
+        let (hmmfrom, hmm_to, alifrom, ali_to) = if let Some(ref ad) = best.ad {
+            (ad.hmmfrom, ad.hmmto, ad.sqfrom, ad.sqto)
+        } else {
+            (0, 0, 0, 0)
+        };
+        // C passes the 6-char literal "   +  " / "   -  " to %6s.
+        let strand_field = if best.iali <= best.jali {
+            "   +  "
+        } else {
+            "   -  "
+        };
+        let acc_s = hit.acc.as_str();
+        let acc_display: &str = if acc_s.is_empty() { "-" } else { acc_s };
+        let qacc_display = qacc.filter(|s| !s.is_empty()).unwrap_or("-");
+        let desc_display = if hit.desc.is_empty() {
+            "-"
+        } else {
+            hit.desc.as_str()
+        };
+        let ev_str = fmt_evalue(evalue_scale * c_exp_f64(hit.lnp));
+        // C p7_tophits.c:1649 long_targets row:
+        //   "%-*s %-*s %-*s %-*s %7d %7d %*PRId64 x5 %6s %9.2g %6.1f %5.1f  %s"
+        writeln!(
+            f,
+            "{tname} {tacc} {qn} {qacc} {hf:>7} {ht:>7} {af:>posw$} {at:>posw$} {ef:>posw$} {et:>posw$} {sl:>posw$} {strand} {ev:>9} {sc} {bi}  {desc}",
+            tname = crate::output::pad_right(&hit.name, namew),
+            tacc = crate::output::pad_right(acc_display, taccw),
+            qn = crate::output::pad_right(qname, qw),
+            qacc = crate::output::pad_right(qacc_display, qaccw),
+            hf = hmmfrom,
+            ht = hmm_to,
+            af = alifrom,
+            at = ali_to,
+            ef = best.ienv,
+            et = best.jenv,
+            sl = hit.n,
+            strand = strand_field,
+            ev = ev_str,
+            sc = crate::output::fmt_score(hit.score),
+            bi = crate::output::fmt_bias(best.dombias),
+            desc = desc_display,
+            posw = posw,
+        )
+        ?;
+    }
+    if let Some(tail) = tail {
+        write_table_footer(f, tail)?;
+    }
+    Ok(())
+}
+
+/// Write C-nhmmscan-style Dfam tabular output (`--dfamtblout`).
+///
+/// This is the long-target/DNA table used by C `nhmmscan`, not the protein
+/// Pfam-style two-section table used by `hmmscan --pfamtblout`.
+pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
+    f: &mut W,
+    qname: &str,
+    qacc: Option<&str>,
+    length_header: &str,
+    th: &crate::tophits::TopHits,
+    evalue_scale: f64,
+) -> std::io::Result<()> {
+    use crate::tophits::P7_IS_REPORTED;
+
+    let tnamew = th
+        .hits
+        .iter()
+        .map(|h| h.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(20);
+    let taccw = th
+        .hits
+        .iter()
+        .map(|h| if h.acc.is_empty() { 1 } else { h.acc.len() })
+        .max()
+        .unwrap_or(0)
+        .max(20);
+    let qnamew = qname.len().max(20);
+    let posw = th
+        .hits
+        .iter()
+        .flat_map(|hit| {
+            hit.dcl.iter().flat_map(|dom| {
+                [
+                    dom.iali.unsigned_abs() as usize,
+                    dom.jali.unsigned_abs() as usize,
+                    dom.ienv.unsigned_abs() as usize,
+                    dom.jenv.unsigned_abs() as usize,
+                    hit.n,
+                ]
+            })
+        })
+        .map(|pos| pos.to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(7);
+    let tname_hdrw = tnamew - 1;
+
+    writeln!(f, "# hit scores")?;
+    writeln!(f, "# ----------")?;
+    writeln!(f, "#")?;
+    writeln!(
+        f,
+        "# {:<tname_hdrw$} {:<taccw$} {:<qnamew$} {:>6} {:>9} {:>5}  hmm-st  hmm-en {:>6} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   description of target",
+        "target name",
+        "acc",
+        "query name",
+        "bits",
+        "  e-value",
+        " bias",
+        "strand",
+        "ali-st",
+        "ali-en",
+        "env-st",
+        "env-en",
+        length_header
+    )
+    ?;
+    writeln!(
+        f,
+        "# {:<tname_hdrw$} {:<taccw$} {:<qnamew$} {:>6} {:>9} {:>5} ------- ------- {:>6} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   ---------------------",
+        "-------------------",
+        "-------------------",
+        "-------------------",
+        "------",
+        "---------",
+        "-----",
+        "------",
+        "-------",
+        "-------",
+        "-------",
+        "-------",
+        "-------"
+    )
+    ?;
+
+    for hit in &th.hits {
+        if hit.flags & P7_IS_REPORTED == 0 {
+            continue;
+        }
+        let Some(dom) = hit.dcl.first() else {
+            continue;
+        };
+        let (hmmfrom, hmmto, alifrom, alito) = if let Some(ref ad) = dom.ad {
+            (ad.hmmfrom, ad.hmmto, ad.sqfrom, ad.sqto)
+        } else {
+            (0, 0, dom.iali as usize, dom.jali as usize)
+        };
+        let strand = if dom.iali <= dom.jali {
+            "   +  "
+        } else {
+            "   -  "
+        };
+        let acc = qacc
+            .filter(|acc| !acc.is_empty())
+            .or_else(|| (!hit.acc.is_empty()).then_some(hit.acc.as_str()))
+            .unwrap_or("-");
+        let desc = if hit.desc.is_empty() {
+            "-"
+        } else {
+            hit.desc.as_str()
+        };
+        writeln!(
+            f,
+            "{}  {} {} {} {:>9} {} {:>7} {:>7} {} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   {}",
+            crate::output::pad_right(&hit.name, tnamew),
+            crate::output::pad_right(acc, taccw),
+            crate::output::pad_right(qname, qnamew),
+            crate::output::fmt_score(hit.score),
+            fmt_evalue(evalue_scale * c_exp_f64(hit.lnp)),
+            crate::output::fmt_bias(dom.dombias),
+            hmmfrom,
+            hmmto,
+            strand,
+            alifrom,
+            alito,
+            dom.ienv,
+            dom.jenv,
+            hit.n,
+            desc,
+        )
+        ?;
+    }
+    Ok(())
+}
+
+pub(crate) fn search_dfam_query_accession(qacc: Option<&str>) -> &str {
+    qacc.filter(|acc| !acc.is_empty()).unwrap_or("-")
+}
+
+/// Write nhmmer `--aliscoresout` rows.
+///
+/// C stores these values in `Domain::scores_per_pos`; keep nhmmer's side-channel
+/// local by recomputing the same displayed-column contribution from the
+/// alignment display and configured profile when the artifact is written.
+pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
+    f: &mut W,
+    qname: &str,
+    th: &crate::tophits::TopHits,
+    gm: &Profile,
+    abc: &Alphabet,
+) -> std::io::Result<()> {
+    use crate::tophits::P7_IS_REPORTED;
+
+    for hit in &th.hits {
+        if hit.flags & P7_IS_REPORTED == 0 {
+            continue;
+        }
+        let Some(dom) = hit.dcl.first() else {
+            continue;
+        };
+        let Some(ad) = dom.ad.as_ref() else {
+            continue;
+        };
+        write!(f, "{} {} {} {} :", qname, hit.name, dom.iali, dom.jali)?;
+        for score in nhmmer_alignment_scores_per_pos(ad, gm, abc) {
+            match score {
+                Some(score) => write!(f, " {:.3}", score)?,
+                None => write!(f, " >")?,
+            }
+        }
+        writeln!(f)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn nhmmer_alignment_scores_per_pos(
+    ad: &crate::tophits::AliDisplay,
+    gm: &Profile,
+    abc: &Alphabet,
+) -> Vec<Option<f32>> {
+    use crate::profile::{P7P_DD, P7P_DM, P7P_II, P7P_IM, P7P_MD, P7P_MI, P7P_MM};
+
+    let model = ad.model.as_bytes();
+    let aseq = ad.aseq.as_bytes();
+    let n = model.len().min(aseq.len());
+    let mut scores = vec![Some(0.0_f32); n];
+    let mut j = ad.hmmfrom.saturating_sub(1);
+    let mut k = 0usize;
+
+    while k < n {
+        if model[k] != b'.' && aseq[k] != b'-' {
+            j += 1;
+            let x = residue_code_for_alignment_score(abc, aseq[k]) as usize;
+            let emission = gm.msc(j, x);
+            let mm = if j == 1 { 0.0 } else { gm.tsc(j - 1, P7P_MM) };
+            scores[k] = finite_aliscore_bits(emission + mm);
+            k += 1;
+        } else if model[k] == b'.' {
+            scores[k] = None;
+            let mut sc = gm.tsc(j, P7P_MI);
+            k += 1;
+            while k < n && model[k] == b'.' {
+                scores[k] = None;
+                sc += gm.tsc(j, P7P_II);
+                k += 1;
+            }
+            sc += gm.tsc(j, P7P_IM) - gm.tsc(j, P7P_MM);
+            scores[k - 1] = finite_aliscore_bits(sc);
+        } else if aseq[k] == b'-' {
+            scores[k] = None;
+            let mut sc = gm.tsc(j, P7P_MD);
+            j += 1;
+            k += 1;
+            while k < n && aseq[k] == b'-' {
+                scores[k] = None;
+                sc += gm.tsc(j, P7P_DD);
+                j += 1;
+                k += 1;
+            }
+            sc += gm.tsc(j, P7P_DM) - gm.tsc(j, P7P_MM);
+            scores[k - 1] = finite_aliscore_bits(sc);
+        } else {
+            scores[k] = None;
+            k += 1;
+        }
+    }
+
+    scores
+}
+
+pub(crate) fn finite_aliscore_bits(score_nats: f32) -> Option<f32> {
+    use crate::util::cmath::ESL_CONST_LOG2R;
+
+    if score_nats.is_finite() {
+        Some(score_nats * ESL_CONST_LOG2R as f32)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn residue_code_for_alignment_score(abc: &Alphabet, residue: u8) -> u8 {
+    let code = abc.digitize_symbol(residue);
+    if (code as usize) < abc.kp {
+        code
+    } else {
+        abc.unknown_code()
+    }
+}
+
+/// C: the long-target branches of p7_tophits_Targets and p7_tophits_Domains
+/// (hmmer/src/p7_tophits.c)
+///
+/// The nhmmer hit list ("Scores for complete hits") and per-hit annotation
+/// with alignments. Moved verbatim from `subcmd/nhmmer.rs` `run()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_nhmmer_hits_report<W: std::io::Write + ?Sized>(
+    out: &mut W,
+    th: &crate::tophits::TopHits,
+    hmm_name: &str,
+    hmm_m: usize,
+    hmm_cs: Option<&[u8]>,
+    linewidth: usize,
+    show_acc: bool,
+    noali: bool,
+) -> std::io::Result<()> {
+    use crate::output::fmt_evalue;
+    use crate::util::cmath::c_exp_f64;
+    // Output — nhmmer-specific long_target format (C p7_tophits_Targets
+    // with pli->long_targets = TRUE).
+    let namew = th
+        .hits
+        .iter()
+        .filter(|h| h.flags & crate::tophits::P7_IS_REPORTED != 0)
+        .map(|h| h.name.len())
+        .max()
+        .unwrap_or(8)
+        .max(8);
+    let posw = th
+        .hits
+        .iter()
+        .filter(|h| h.flags & crate::tophits::P7_IS_REPORTED != 0)
+        .flat_map(|h| {
+            h.dcl.iter().flat_map(|d| {
+                [d.iali, d.jali, d.ienv, d.jenv]
+                    .into_iter()
+                    .map(|v| v.abs().to_string().len())
+            })
+        })
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    // C: descw = ESL_MAX(32, textw - namew - 2*posw - 32), 0 = unlimited.
+    let descw = if linewidth > 0 {
+        linewidth.saturating_sub(namew + 2 * posw + 32).max(32)
+    } else {
+        0
+    };
+
+    writeln!(out, "Scores for complete hits:")?;
+    writeln!(
+        out,
+        "  {:>9} {:>6} {:>5}  {:<namew$} {:>posw$} {:>posw$}  Description",
+        "E-value",
+        " score",
+        " bias",
+        "Sequence",
+        "start",
+        "end",
+        namew = namew,
+        posw = posw,
+    )?;
+    writeln!(
+        out,
+        "  {:>9} {:>6} {:>5}  {:<namew$} {:>posw$} {:>posw$}  -----------",
+        "-------",
+        "------",
+        "-----",
+        "--------",
+        "-----",
+        "-----",
+        namew = namew,
+        posw = posw,
+    )?;
+
+    let mut have_printed_incthresh = false;
+    for hit in &th.hits {
+        if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
+            continue;
+        }
+        // Print "inclusion threshold" separator when transitioning from
+        // included to reported-but-not-included hits (match C
+        // p7_tophits.c:1181).
+        if hit.flags & crate::tophits::P7_IS_INCLUDED == 0 && !have_printed_incthresh {
+            writeln!(out, "  ------ inclusion threshold ------")?;
+            have_printed_incthresh = true;
+        }
+        let best_dom = hit.dcl.first();
+        let (iali, jali) = best_dom.map(|d| (d.iali, d.jali)).unwrap_or((0, 0));
+        let dom_bias_bits = best_dom.map(|d| d.dombias).unwrap_or(hit.bias);
+        // Match C's "%c %9.2g %6.1f %5.1f  %-*s %*ld %*ld" — newness,
+        // then E-value in %g format.
+        write!(
+            out,
+            "  {} {} {}  {} {:>posw$} {:>posw$} ",
+            fmt_evalue(c_exp_f64(hit.lnp)),
+            crate::output::fmt_score(hit.score),
+            crate::output::fmt_bias(dom_bias_bits),
+            crate::output::pad_right(
+                if show_acc && !hit.acc.is_empty() {
+                    &hit.acc
+                } else {
+                    &hit.name
+                },
+                namew
+            ),
+            iali,
+            jali,
+            posw = posw,
+        )?;
+        out.write_all(super::truncate_for_textw(&hit.desc, descw))?;
+        out.write_all(b"\n")?;
+    }
+
+    if th.nreported == 0 {
+        // C p7_tophits_Targets (p7_tophits.c:1245) writes "No hits".
+        // The separate "No targets detected" message is emitted later
+        // after the Annotation section header (p7_tophits.c:1471).
+        writeln!(
+            out,
+            "\n   [No hits detected that satisfy reporting thresholds]"
+        )?;
+    }
+
+    // Per-hit annotation block (C p7_tophits_Domains with long_targets).
+    writeln!(out)?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        // C p7_tophits.c:1277: "Annotation for each hit %s:\n" where %s is
+        // " (and alignments)" or "". The literal space after "hit" stays, so
+        // the --noali line is "...hit :" (space before colon) and the
+        // alignment line is "...hit  (and alignments):" (colon, no space).
+        "Annotation for each hit {}:",
+        if noali { "" } else { " (and alignments)" }
+    )?;
+    // C p7_tophits.c:1471: emit "No targets detected" when nothing was
+    // reported. Matches C's separate no-targets message in the Domains
+    // section (distinct from the "No hits detected" message in the
+    // Scores/Targets section above).
+    if th.nreported == 0 {
+        writeln!(
+            out,
+            "\n   [No targets detected that satisfy reporting thresholds]"
+        )?;
+    }
+    for hit in &th.hits {
+        if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
+            continue;
+        }
+        super::write_domain_hit_title(
+            out,
+            if show_acc && !hit.acc.is_empty() {
+                &hit.acc
+            } else {
+                &hit.name
+            },
+            &hit.desc,
+            linewidth,
+        )?;
+        if hit.nreported == 0 {
+            writeln!(
+                out,
+                "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
+            )
+            ?;
+            writeln!(out)?;
+            continue;
+        }
+        writeln!(
+            out,
+            "   {:>6} {:>5} {:>9} {:>9} {:>9} {:>2} {:>9} {:>9} {:>2} {:>9} {:>9}    {:>9} {:>2} {:>4}",
+            "score",
+            "bias",
+            "  Evalue",
+            "hmmfrom",
+            "hmm to",
+            "  ",
+            " alifrom ",
+            " ali to ",
+            "  ",
+            " envfrom ",
+            " env to ",
+            "  sq len ",
+            "  ",
+            "acc"
+        )
+        ?;
+        writeln!(
+            out,
+            "   {:>6} {:>5} {:>9} {:>9} {:>9} {:>2} {:>9} {:>9} {:>2} {:>9} {:>9}    {:>9} {:>2} {:>4}",
+            "------",
+            "-----",
+            "---------",
+            "-------",
+            "-------",
+            "  ",
+            "---------",
+            "---------",
+            "  ",
+            "---------",
+            "---------",
+            "---------",
+            "  ",
+            "----"
+        )
+        ?;
+
+        for dom in &hit.dcl {
+            if !dom.is_reported {
+                continue;
+            }
+            let (hmmfrom, hmmto, sqfrom, sqto) = if let Some(ref ad) = dom.ad {
+                (ad.hmmfrom, ad.hmmto, ad.sqfrom, ad.sqto)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let hmmfrom_bracket = if hmmfrom == 1 { '[' } else { '.' };
+            let hmmto_bracket = if hmmto == hmm_m { ']' } else { '.' };
+            let sqfrom_bracket = if sqfrom == 1 { '[' } else { '.' };
+            let sqto_bracket = if sqto as i64 == hit.n as i64 {
+                ']'
+            } else {
+                '.'
+            };
+            let envfrom_bracket = if dom.ienv == 1 { '[' } else { '.' };
+            let envto_bracket = if dom.jenv == hit.n as i64 { ']' } else { '.' };
+            let env_span = (dom.jenv - dom.ienv).abs() as f32;
+            let acc_val = dom.oasc / (1.0 + env_span);
+            writeln!(
+                out,
+                " {} {} {} {} {:>9} {:>9} {}{} {:>9} {:>9} {}{} {:>9} {:>9} {}{} {:>9}    {}",
+                if dom.is_included { '!' } else { '?' },
+                crate::output::fmt_score(dom.bitscore),
+                crate::output::fmt_bias(dom.dombias),
+                fmt_evalue(c_exp_f64(dom.lnp)),
+                hmmfrom,
+                hmmto,
+                hmmfrom_bracket,
+                hmmto_bracket,
+                sqfrom,
+                sqto,
+                sqfrom_bracket,
+                sqto_bracket,
+                dom.ienv,
+                dom.jenv,
+                envfrom_bracket,
+                envto_bracket,
+                hit.n,
+                crate::output::fmt_width4_2(acc_val as f64),
+            )?;
+        }
+
+        // Alignment block.
+        if !noali {
+            for dom in &hit.dcl {
+                if !dom.is_reported {
+                    continue;
+                }
+                if let Some(ref ad) = dom.ad {
+                    if !ad.model.is_empty() {
+                        writeln!(out)?;
+                        writeln!(out, "  Alignment:")?;
+                        writeln!(
+                            out,
+                            "  score: {} bits",
+                            crate::output::fmt_fixed1(dom.bitscore as f64)
+                        )?;
+                        // Build CS line from hmm.cs over positions hmmfrom..=hmmto.
+                        let cs_line = hmm_cs.map(|cs: &[u8]| {
+                            let mut s = String::with_capacity(ad.model.len());
+                            let mut cs_idx = ad.hmmfrom;
+                            for ch in ad.model.chars() {
+                                if ch == '.' {
+                                    s.push('.');
+                                } else {
+                                    s.push(if cs_idx < cs.len() {
+                                        cs[cs_idx] as char
+                                    } else {
+                                        ' '
+                                    });
+                                    cs_idx += 1;
+                                }
+                            }
+                            s
+                        });
+                        crate::tophits::print_alidisplay_blocks(
+                            &mut &mut *out,
+                            hmm_name,
+                            if show_acc && !hit.acc.is_empty() {
+                                &hit.acc
+                            } else {
+                                &hit.name
+                            },
+                            ad,
+                            cs_line.as_deref(),
+                            linewidth,
+                        )?;
+                    }
+                }
+            }
+        }
+        writeln!(out)?;
+    }
+
+    Ok(())
+}
+
+/// C: the `pli->pos_output` accumulation (hmmer/src/p7_pipeline.c): aligned
+/// residues summed over the reported domains of reported hits.
+pub(crate) fn long_target_pos_output(th: &crate::tophits::TopHits) -> u64 {
+    let mut pos_output: u64 = 0;
+    for hit in &th.hits {
+        if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
+            continue;
+        }
+        for dom in &hit.dcl {
+            if dom.is_reported {
+                pos_output += ((dom.jali - dom.iali).abs() + 1) as u64;
+            }
+        }
+    }
+    pos_output
+}

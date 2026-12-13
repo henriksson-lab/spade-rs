@@ -3,6 +3,8 @@
 // Copyright (c) 2011-2014 Saint Petersburg Academic University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{collections::BTreeSet, sync::OnceLock, thread};
 
 use crate::common::kmer_index::kmer_mph::kmer_index::INVALID_IDX;

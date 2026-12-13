@@ -64,7 +64,7 @@ Paths in the table are relative to `spades/src/` and `rust/spades-core/src/`, re
 | `common/assembly_graph/core` | `common/assembly_graph/core` | `graph_core`, `action_handlers`, `observable_graph`, `construction_helper` (`.hpp` to `.rs`) | Integration |
 
 - Sequence retains the 60-base inline cutoff, native word archive representation, and constant-time long substring and reverse-complement views. Measure the `Arc<[u64]>` representation against upstream memory use on real datasets.
-- The sequence tools bind the pinned vendored Edlib C ABI for the SPAdes-specific extended SHW mode. The crate currently builds that third-party C++ source with `cc`. The binding and vendored source need to travel together until that dependency is replaced or packaged.
+- This batch initially used the pinned Edlib C ABI. Sequence tools now call the [Rust Edlib port](rust/edlib), including the SPAdes-specific extended SHW mode.
 - FASTA/FASTQ loading uses the translated byte scanner and `flate2` for gzip, including concatenated gzip streams. Parser dispatch still needs integration with BAM and conditional SRA support.
 - Graph event handlers are owned registrations. They receive the live core at callback time and preserve forward delivery except for reverse-order deletion, as in C++. Smart iterators and concurrent graph callers still need to be ported on top of this registration API. Construction helpers copy both actual endpoints of a component and check the returned conjugate IDs.
 - Fourth batched `cargo check --workspace --all-features --offline` passed. No unit or dataset tests were run.
@@ -78,7 +78,7 @@ Paths in the table are relative to `spades/src/` and `rust/spades-core/src/`, re
 | `common/io/reads` | `common/io/reads` | `paired_read`, `longest_valid_wrapper`, `splitting_wrapper` (`.hpp` to `.rs`) | I/O |
 | `common/assembly_graph/core` | `common/assembly_graph/core` | `debruijn_data`, `coverage`, `graph`, `kmer_iterator` (`.hpp` to `.rs`) | Integration and sequence |
 
-- The first-party native sequence directory is translated. Build integration retains the pinned Edlib dependency described above.
+- The first-party native sequence directory is translated. Sequence tools use the Rust Edlib subcrate.
 - The concrete de Bruijn graph includes conjugate vertices and edges, overlap links, and event-driven coverage. Path merges read old conjugate IDs before deleting the old edges, so links can be updated afterwards. Verify link behavior on actual graph construction and simplification runs once available.
 - Paired reads keep the upstream binary read order, caller-supplied insert size, and TellSeq auxiliary record behavior. The fallible split stream stages errors encountered during lookahead for the next read.
 - The k-mer iterator uses Rust exhaustion and skips short sequences. The HLL archive now uses binary serialization for its register count and bytes. Known iteration-order and memory-layout adaptations remain candidates for real-data checks.
@@ -608,3 +608,220 @@ Restored parallel graph k-mer packing, BooPHF bitmap construction, position fill
 | Rust, final parallel batch | 1m31s | 404.5 | 1,132 MiB |
 
 The final Rust run reproduced all 17 BMock12 artifacts byte for byte, matched the K21 binary contigs from the preceding Rust build, and matched upstream K33 library metadata including insert-size histograms after normalizing paths. K33 gap closing dropped from 37.1–41.9 seconds before restoring parallelism to 14.4 seconds. The five direct perfect-hash builds dropped from 15.8 seconds in the initial parallel batch to 7.2 seconds in the final batch. The C++ probe compared serialized one- and eight-thread hash indexes and queried mixed hits and misses, including duplicate keys and fast-mode overflow. The benchmark logs are under `parallel-8`, `pinned-current-8`, and `parallel-final-8` in the same scratch directory.
+
+## Optional polishing aligners
+
+Ran `spades corrector-core` with the same E. coli isolate assembly as reference and the same 200,000 ERR022075 read pairs. The timings include index construction, mapping, and correction with `mapped_squared`. All runs used the same eight-core CPU affinity and the configured thread count below. These are single-run measurements of the polishing stage.
+
+| Aligner | 1 thread wall | 1 thread peak RSS | 8 threads wall | 8 threads peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Bundled BWA | 62.3 s | 140 MiB | 19.9 s | 363 MiB |
+| minibwa | 39.0 s | 267 MiB | 11.8 s | 271 MiB |
+| BWA-MEM2 | 66.7 s | 310 MiB | 22.3 s | 939 MiB |
+
+Each aligner's corrected FASTA was byte-identical across its two runs. The FASTA differed across aligners. The optional backends filter supplementary and secondary SAM records and validate mate names before splitting pairs. The bundled BWA path retains the pinned upstream pairing behavior.
+
+## Edlib
+
+The [Edlib subcrate](rust/edlib) replaces the C++ dependency in sequence tools
+and preserves the SPAdes-specific extended prefix scores and exact global
+traceback order. The pinned C++ reference matched all 25,959 differential
+cases. The corpus covered cutoff failures, dynamic bounds, the 64-bit block
+boundaries, padded prefix endpoints, and Hirschberg reconstruction. Independent
+CIGAR replay checked 4,305 paths. The library compiled for macOS ARM64, Windows
+GNU x86-64, and WebAssembly.
+
+Single-core timings use pinned C++ compiled with `-O3` and the optimized Rust
+build with debug assertions enabled. Both harnesses preloaded pairs of
+8,192-base sequences with 120 attempted edits per pair. CPU times are
+medians from three runs. Peak RSS includes each harness and its input data.
+
+| Global task | C++ user CPU | Rust user CPU | C++ peak RSS | Rust peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Distance, 2,560 alignments | 2.31 s | 2.16 s | 6.25 MiB | 4.06 MiB |
+| Path, 640 alignments | 3.58 s | 3.16 s | 7.19 MiB | 4.38 MiB |
+
+SPAligner produced identical GPA output for 128 PacBio HiFi reads on the
+E. coli isolate graph. An eight-thread run pinned to the same eight CPUs took
+41.6 s with C++ Edlib and 41.7 s with Rust Edlib. User CPU fell from 41.3 s to
+39.0 s and peak RSS fell from 71.7 MiB to 70.3 MiB. Cycle profiles traced the
+initial slowdown to the semi-global band update. Inlining that update and
+moving endpoint buffers into the caller recovered the time.
+
+The hybrid E. coli fixture matched pinned upstream byte for byte at one and
+eight threads across ten artifacts, including the assembly graphs, FASTA
+outputs, gap records, and long-read paths.
+
+## BooPHF, GQF, coverage math, SPOA, and SSW
+
+- BooPHF matched native checkpoint bytes across 13 case families, including
+  fast-mode overflow and final-map collisions. The packed XXH3 replay also
+  matched 16,384 member and 4,096 nonmember lookups. Reusing the worker team
+  brought the eight-thread 768,000-key benchmark from 0.494 s to 0.286 s per
+  four builds. Pinned C++ took 0.239 s. Peak RSS was 15.1 MiB for Rust and
+  16.3 MiB for C++. [Source mapping](rust/boophf/SOURCES.md)
+- GQF matched 108,397 native operation results and all 71 checkpoint archives
+  over remainder widths 2–56. Separate probes checked removals and writable
+  native-format mapped archives. Direct byte and word slot access brought
+  the dense 4.2-million-slot benchmarks to 2.825 s for 8-bit slots and 3.060 s
+  for packed 7-bit slots. Pinned C took 3.070 s and 3.065 s, with the same
+  peak RSS. [Source mapping](rust/gqf/SOURCE.md)
+- Nelder–Mead matched pinned NLopt bit for bit across 89 cases and 11,776
+  objective evaluations, including evaluation order and stopping decisions.
+  The Boost.Math coverage probes found differences of up to 1 ULP in zeta
+  and 5 ULP in the skew-normal PDF. The hybrid fixture retained identical
+  genomic-info checkpoints while its single-thread coverage stage dropped
+  from 30.2 s to 10.0 s. The IonHammer replay on 21,058 real Ion Torrent reads
+  reproduced the corrected FASTA and normalized dataset metadata.
+  [Source mapping](rust/coverage-math/SOURCES.md)
+- The standard pinned SPOA build and `spoars` 0.1.4 matched per-read scores
+  and traceback, raw consensus, column coverage, and end trimming on 31,614
+  ordered inputs. An explicitly SSE4.1-enabled build of the older native
+  source differed on 67 of 374 default-scoring trimmed consensuses. The
+  difference comes from the corrected convex gap traceback stopping rule in
+  SPOA 4.1.5. The hybrid E. coli fixture matched 11 artifacts at one and eight
+  threads, including genomic-info checkpoints, gap records, and long-read paths.
+  [SPOA 4.1.5 release](https://github.com/rvaser/spoa/releases/tag/4.1.5)
+- SSW matched native scores, endpoints, and CIGARs in 17,558 comparisons,
+  including real-contig slices and saturation cases. On the contig-derived
+  timing workload the final Rust median was 1.619 s for 9,216 comparisons.
+  Pinned C++ took 1.622 s. [Source mapping](rust/ssw/SOURCES.md)
+
+The yeast RNA fixture and the E. coli isolate restart fixture matched all 17
+golden outputs in total. The four new subcrates checked for macOS ARM64,
+Windows GNU x86-64, and WebAssembly. The default Linux executable links BWA, zlib, and HMMER/Easel.
+
+The final eight-thread BMock12 run matched all 17 files against both pinned
+SPAdes and the pre-port Rust build. On the shared host, the pre-port and final
+runs took 191.6 s and 192.9 s wall, used 618.5 s and 594.1 s user CPU, and
+peaked at 1,133 MiB and 1,140 MiB RSS, respectively. User-mode cycles fell
+from 1.497 trillion to 1.414 trillion. The benchmark and stage traces are in
+`/tmp/spades-spoars.dokg2c`.
+
+## BooPHF fixed-width hashing and optimization audit
+
+The eight-thread BMock12 trace recorded five direct edge-index perfect-hash
+builds at K33, totaling 17.2 s. K21 and K33 also use BooPHF in segmented
+index construction. Edge mapping repeatedly queries these indexes.
+
+A fresh replay of the packed-key benchmark put the existing Rust builder
+and the native OpenMP builder within run-to-run variation at eight threads.
+Specializing XXH3-128 for the 8- and 16-byte records used by SPAdes reduced
+median build time by about 10% and user CPU by 16–18% in alternating
+eight-thread runs. Peak RSS stayed within 160 KiB of the previous Rust
+build. The dispatch occurs once per build. Checkpoint bytes matched the native builder
+on both 768,000-key samples drawn from the BMock12 graph, across one- and
+eight-thread runs. Each sample mapped all 768,000 members to unique slots and
+matched 4,096 additional lookup results. [SPAdes adapter](rust/spades-core/src/common/kmer_index/kmer_mph/boophf.rs)
+
+The release replay matched all 17 BMock12 artifacts. The five direct K33
+builds took 11.9 s in the follow-up, after 17.2 s in the earlier run. The two
+whole-assembly runs took 137.0 s and 192.9 s, respectively, on the shared
+host. Use the alternating packed-key trials to estimate the effect of the
+hash specialization.
+
+The read-only audits identified these opportunities for separate benchmarks.
+
+| Path | Candidate | Parity check |
+| --- | --- | --- |
+| BayesHammer and GQF | Share an immutable view of the completed solid-k-mer filter during parallel splitting. Current lookups acquire its mutex. | Corrected reads and count checkpoints at one and eight threads. [Filter handoff](rust/spades-core/src/projects/hammer/kmer_data.rs) |
+| Coverage fit | Hoist fixed mixture weights and scales per objective evaluation. Share the identical powered boundary between adjacent coverage bins. | Objective evaluations and genomic-info checkpoint bytes. [Coverage model](rust/spades-core/src/common/modules/coverage_model/kmer_coverage_model.rs) |
+| Read mapping | Defer updating the packed k-mer while graph threading succeeds. Reconstruct the window on index fallback. | Mapping paths and BMock12 artifacts. [Sequence mapper](rust/spades-core/src/common/alignment/sequence_mapper.rs) |
+| Edlib and gap search | Reuse a prepared query profile for repeated graph-edge intervals within a gap search. | Extended endpoint order, scores, GPA output, and gap records. [Gap search](rust/spades-core/src/common/alignment/pacbio/gap_dijkstra.rs) |
+| FASTQ ingestion | Reuse the record buffers as well as the batch allocation. | Binary read archives, quality conversion, and peak RSS. [Read feeder](rust/spades-core/src/common/io/reads/async_read_stream.rs) |
+| SPOA | Compute trim bounds across all retained variants, then materialize only the capped consensus inputs in order. | Exact input sequences, consensus, and coverage. [Gap consensus](rust/spades-core/src/projects/spades/hybrid_gap_closer.rs) |
+| SSW | Build the word profile only after byte-score saturation and bypass both profiles on a full exact match. | Exact scores, positions, and CIGARs in the existing differential corpus. [SSW setup](rust/ssw/src/ssw.rs) |
+| minibwa polishing | Pass typed alignments in process to avoid writing and rereading intermediate SAM. | Mate and primary-alignment selection, corrected FASTA, and peak RSS. [Alignment output](rust/spades-core/src/common/alignment/minibwa.rs) |
+
+## Coverage fitting, alignment setup, and BayesHammer CQF follow-up
+
+- Coverage fitting prepares the fixed mixture terms once per parameter vector
+  and shares the powered boundary between adjacent error bins. A replay of
+  the saved hybrid histogram matched all 26,058 optimizer evaluations and the
+  final fit bit for bit. An isolated counter pair used 4.9% fewer cycles for
+  the full fit, with a 32.4% reduction in the E-step loop. Full-fit wall
+  timings varied on the shared host.
+- The E. coli hybrid replay matched all 11 artifacts at both one and eight
+  threads. This includes the saved coverage parameters, gap records,
+  long-read paths, and assembly. In the paired traces, the coverage stage
+  took 8.95 s and 8.78 s at one thread and 8.64 s and 7.82 s at eight
+  threads, before and after the batch, respectively.
+- SPOA preparation measures the trim bounds across all retained variants
+  and materializes only the capped ASCII input list in the same order as
+  before. An isolated test matched 192 groups with mixed lengths and
+  orientations, including groups where later reads determine the trim bounds.
+  Preparation median user CPU fell from 1.95 s to 0.30 s over 2,880 groups
+  per run. These figures measure preparation separately from consensus.
+- SSW bypasses profile construction on a full exact match and builds the
+  forward word profile only on byte saturation. All 17,558 pinned
+  comparisons had exact score, endpoint, and CIGAR parity, and 24 empty
+  cases retained their prior behavior. Exact-match median user CPU fell
+  from 4.67 s to 1.63 s. The mixed contig timing was approximately level.
+  The byte-fit near-match replay ran slower in several trials, with the
+  profile dominated by the same banded traceback as before.
+- BayesHammer batches capped updates in a fixed-size stack buffer, then moves
+  the completed filter into an immutable view for the parallel splitter.
+  The prototype used 24,000 original E. coli reads and 3.72 million k-mer
+  events. Median counting time fell from 1.179 to 1.122 s at one thread and
+  from 2.807 to 1.167 s at eight. Counts and packed filter blocks matched,
+  and forced overflow still disabled filtering. An isolated API replay
+  checked counts and freeze behavior with and without capacity overflow.
+
+The BMock12 correction replay used 200,000 paired reads, singleton filtering,
+and eight threads on the same CPUs. K-mer indexing took 158.05 s in the
+baseline, 113.61 s with immutable lookups, and 64.33 s with batched updates
+and immutable lookups. Total wall time fell from 270.72 s to 168.64 s, user
+CPU from 728.70 s to 463.80 s, and peak RSS from 1,123,032 KiB to 1,122,600 KiB.
+
+All five corrected FASTQs and the pre-cluster index matched byte for byte.
+Corrected dataset metadata matched after normalizing paths. The 22,384,677
+Hamming clusters had identical member sets. Later debug checkpoints varied
+in Hamming cluster serialization order and the low bits of `total_qual`,
+which multiplies `f32` values in worker lock order. In the final comparison,
+19,640 of 22,777,116 records had a `total_qual` difference of at most 6 ULP.
+Key/index tables, counts, flags, and packed qualities matched.
+
+## In-process local stages and Rust HMMER/Easel
+
+- The bundled workflow produced eight byte-identical assembly artifacts. The Linux trace had one launcher invocation and zero child executable invocations, down from four child stage invocations. It showed no writes to the process address-space or descriptor limits. An embedded caller completed two concurrent runs with independently captured logs and preserved host limits. The pinned real E. coli isolate restart fixture matched all nine artifacts across stop at K21 and continue at K33.
+- The Rust HMMER and Easel implementations preserve the pinned PathRacer log-sum initialization sequence and restore caller floating-point control settings. Loaded protein and DNA models matched the pinned native node-by-node transition and emission values and alphabet tables bit for bit. Across 840 standard matcher comparisons, hit selection, scores, flags, and 830 domain records matched. The format checks covered HMMER2, HMMER3 legacy and current versions, pressed models, and mixed protein and DNA model files.
+- PathRacer reproduced all 27 checked artifacts across frameshift, nucleotide, and protein workflows, including a FASTA-built model and event archive replay. The positive BGC replay on 200,000 ERR022075 read pairs matched 68 preliminary and 56 final model hits, all 35 candidate GFAs, cluster FASTAs, and HMM statistics. The restricted graph matched after normalizing allocator-derived labels, and all 56 restricted contig sequences matched in output order.
+
+## In-process polishing
+
+BWA, BWA-MEM2, and minibwa use the typed `PolishingIndex` library API for index
+construction and mapping. Each assembly reference is loaded once for all of
+its read libraries. Legacy BWA calls the pinned C kernels through a typed
+bridge. BWA-MEM2 keeps index construction files in private scratch, and minibwa
+keeps its index in memory. The standalone aligner subcommands remain available.
+
+The bundled careful workflow reproduced eight prior artifacts per aligner.
+Linux traces showed zero child executable invocations for all three and no
+changes to the host address-space or descriptor limits. An older BWA-MEM2
+checkpoint continued through both polishing stages and produced the same
+contig and scaffold FASTAs as a fresh run. The library probe reused a loaded
+index across mappings with two thread budgets and returned an error for a
+missing read file for each backend. Direct SAM comparisons covered single-end,
+paired, and interlaced gzip inputs using real E. coli reads. Alignment records
+and reference headers matched the prior implementation. The library SAM
+headers omit the command line.
+
+The 200,000-pair ERR022075 comparison used the same reference, CPU affinity,
+thread count, and correction strategy as the previous subprocess workflow.
+Every corrected FASTA matched its own backend's previous output byte for
+byte. Wall time and peak resident memory cover indexing, alignment, and
+correction. The old workflow's reported peak can include a child process.
+
+| Aligner | Threads | Wall before → in process | Peak RSS before → in process |
+| --- | ---: | ---: | ---: |
+| BWA | 1 | 34.87–35.03 s → 35.23–37.07 s | 139–140 → 141 MiB |
+| BWA | 8 | 13.47 → 10.09 s | 364 → 349 MiB |
+| minibwa | 1 | 21.44 → 19.76 s | 266 → 264 MiB |
+| minibwa | 8 | 8.31 → 6.21 s | 270 → 289 MiB |
+| BWA-MEM2 | 1 | 33.79 → 32.52 s | 315 → 218 MiB |
+| BWA-MEM2 | 8 | 10.84 → 9.89 s | 939 → 941 MiB |
+
+The BWA row at one thread is the range of two runs per version. The other
+rows report a single run per version. The workspace linked the launcher with
+all three backends on Linux and cross-linked it for Windows GNU x86-64 and
+macOS ARM64. The build matrix now includes the optional backends.

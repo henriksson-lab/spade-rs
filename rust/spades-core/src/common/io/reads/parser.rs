@@ -9,7 +9,7 @@ use std::io;
 use std::path::Path;
 
 use crate::common::io::sam::bam_parser::BamParser;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "sra"))]
 use crate::common::io::sra::sra_parser::SraParser;
 
 use super::fasta_fastq_gz_parser::FastaFastqGzParser;
@@ -25,14 +25,21 @@ pub fn select_parser(filename: &Path, flags: FileReadFlags) -> io::Result<Parser
     if extension.is_some_and(|ext| ext == "bam") {
         Ok(Parser::new(BamParser::new(filename, flags)?))
     } else if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("sra")) {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "sra"))]
         return Ok(Parser::new(SraParser::new(filename, flags)?));
-        #[cfg(not(unix))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "The NCBI VDB/NGS SRA reader is unavailable on this platform",
-        ));
+        #[cfg(not(all(unix, feature = "sra")))]
+        return Err(sra_unsupported());
     } else {
         Ok(Parser::new(FastaFastqGzParser::new(filename, flags)?))
     }
+}
+
+#[cfg(not(all(unix, feature = "sra")))]
+pub(crate) fn sra_unsupported() -> io::Error {
+    let message = if cfg!(unix) {
+        "SRA input requires a build with the `sra` Cargo feature"
+    } else {
+        "The NCBI VDB/NGS SRA reader is unavailable on this platform"
+    };
+    io::Error::new(io::ErrorKind::Unsupported, message)
 }

@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    common::utils::memory_limit::ScopedMemoryLimit, projects::spades::main::IterationConfig,
+    common::utils::{
+        filesystem::file_limit::PreserveFileLimit, logger::workflow, memory_limit::StageMemoryLimit,
+    },
+    projects::spades::main::IterationConfig,
 };
 
 use super::{
@@ -71,11 +74,12 @@ pub enum WorkflowOutcome {
 }
 
 pub struct Runtime<'a> {
-    /// Path to the public launcher for exported or isolated stage invocations.
+    /// Path to the public launcher for exported or distributed stage invocations.
     pub executable: Option<&'a Path>,
     pub binary_dir: &'a Path,
     pub hmm_paths: &'a [PathBuf],
     pub sewage_matrix: Option<&'a Path>,
+    /// External BWA override from older library callers. Polishing requires a bundled backend.
     pub bwa: Option<&'a Path>,
     pub mpi: Option<&'a Path>,
     pub argv: Option<&'a [String]>,
@@ -115,7 +119,7 @@ enum Action {
 }
 
 impl Action {
-    fn run(&self, log: &mut dyn Write) -> io::Result<()> {
+    fn run(&self, log: &mut dyn Write, in_process: bool) -> io::Result<()> {
         match self {
             Self::SplitInterlaced { args, destination } => {
                 preprocess_interlaced_reads::main(args, destination, log)
@@ -126,11 +130,11 @@ impl Action {
                 THRESHOLD_FOR_BREAKING_ADDITIONAL_CONTIGS,
                 log,
             ),
-            Self::CorrectReads(prepared) => prepared.run_tool(),
+            Self::CorrectReads(prepared) => prepared.run_tool_with_limits(in_process),
             Self::CompressReads(prepared) => prepared.compress(log),
             Self::Assemble(paths) => {
                 let iteration = IterationConfig::load(paths)?;
-                let _limit = ScopedMemoryLimit::set(iteration.launch.max_memory)?;
+                let _limit = StageMemoryLimit::set(iteration.launch.max_memory, in_process)?;
                 let (mut context, base, overlays) = iteration.create_context()?;
                 assemble_genome(&mut context, &base, &overlays)
             }
@@ -179,7 +183,7 @@ impl Action {
         }
     }
 
-    fn isolate(&self) -> bool {
+    fn is_compute_stage(&self) -> bool {
         matches!(
             self,
             Self::Assemble(_) | Self::CorrectReads(_) | Self::Polish { .. }
@@ -209,7 +213,7 @@ pub fn run_internal_stage(manifest: &Path, stage: &str, log: &mut dyn Write) -> 
                 format!("unknown workflow stage {stage}"),
             )
         })?
-        .run(log)
+        .run(log, false)
 }
 
 struct Plan<'a> {
@@ -606,20 +610,18 @@ fn add_mismatch_correction(
 ) -> io::Result<()> {
     let options = plan.options;
     if options.correction.mismatch_correction.unwrap_or_default() {
-        let bundled_bwa = runtime.bwa.is_none();
-        let bwa = runtime
-            .bwa
-            .map(Path::to_owned)
-            .unwrap_or_else(|| launcher_path(runtime));
+        if runtime.bwa.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "external BWA paths are unsupported; select a bundled polishing aligner",
+            ));
+        }
         if let Some(correction) = CorrectionStage::new(
             options,
             files,
             input_dataset,
-            &bwa,
             options.execution.configs_dir.as_deref(),
-        )
-        .map(|stage| stage.with_bwa_subcommand(bundled_bwa))
-        {
+        ) {
             plan.marker("Mismatch correction", correction_stage::STAGE_START);
             for (index, iteration) in correction.iterations.iter().enumerate() {
                 let prepared =
@@ -986,10 +988,19 @@ fn run_workflow(
         let Some(action) = plan.manifest.actions.get(&command.short_name) else {
             return Ok(CommandDispatch::External);
         };
-        if runtime.executable.is_some() && action.isolate() {
+        let compute_stage = action.is_compute_stage();
+        if engine != GridEngine::Local && runtime.executable.is_some() && compute_stage {
             return Ok(CommandDispatch::External);
         }
-        action.run(log).map_err(|error| {
+        let result = if engine == GridEngine::Local && compute_stage {
+            workflow::run_stage(log, |log| {
+                let _files = PreserveFileLimit::new();
+                action.run(log, true)
+            })
+        } else {
+            action.run(log, false)
+        };
+        result.map_err(|error| {
             if matches!(
                 action,
                 Action::CompressReads(_)

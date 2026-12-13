@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, create_dir_all};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -18,9 +17,11 @@ use crate::common::io::reads::{
 };
 use crate::common::library::library_fwd::LibraryType;
 use crate::common::utils::filesystem::temporary::make_temp_dir;
+use crate::common::utils::logger::workflow::{eprintln, inherit};
 
-use super::config_struct::CorrectorConfig;
+use super::config_struct::{CorrectorConfig, PolishingAligner};
 use super::contig_processor::{ContigProcessor, SamFilesType};
+use super::polishing_index::{PolishingIndex, ReadFiles};
 
 pub struct OneContigDescription {
     pub input_contig_filename: PathBuf,
@@ -143,11 +144,27 @@ impl<'c> DatasetProcessor<'c> {
         let mut file = BufReader::new(File::open(filename)?);
         let mut first = Vec::new();
         let mut second = Vec::new();
-        while read_sam_line(&mut file, &mut first)? {
+        let primary_only = self.config.polishing_aligner != PolishingAligner::Bwa;
+        let next_line: fn(&mut BufReader<File>, &mut Vec<u8>) -> io::Result<bool> = if primary_only
+        {
+            read_primary_sam_line
+        } else {
+            read_sam_line
+        };
+        while next_line(&mut file, &mut first)? {
             if first.first() == Some(&b'@') {
                 continue;
             }
-            let has_second = is_paired && read_sam_line(&mut file, &mut second)?;
+            let has_second = is_paired && next_line(&mut file, &mut second)?;
+            if primary_only && is_paired && (!has_second || sam_name(&first) != sam_name(&second)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "missing or mismatched SAM mate for {}",
+                        String::from_utf8_lossy(sam_name(&first))
+                    ),
+                ));
+            }
             let mut contigs = BTreeSet::new();
             Self::get_aligned_contigs(&first, &mut contigs)?;
             if has_second {
@@ -215,47 +232,6 @@ impl<'c> DatasetProcessor<'c> {
         Ok(())
     }
 
-    fn bwa_command(&self) -> Command {
-        let mut command = Command::new(&self.config.bwa);
-        if self.config.bwa_subcommand {
-            command.arg("bwa");
-        }
-        command
-    }
-
-    fn run_bwa_index(&self) -> io::Result<()> {
-        let status = self
-            .bwa_command()
-            .arg("index")
-            .arg(&self.genome_file)
-            .status()?;
-        check_bwa_status(status, "index")
-    }
-
-    fn run_bwa_mem(
-        &mut self,
-        reads: &[&Path],
-        lib_index: usize,
-        interlaced: bool,
-    ) -> io::Result<PathBuf> {
-        let directory = self.get_lib_dir(lib_index)?;
-        let output = directory.join("tmp.sam");
-        let mut command = self.bwa_command();
-        command
-            .args(["mem", "-v", "1", "-t"])
-            .arg(self.config.max_nthreads.max(1).to_string());
-        if interlaced {
-            command.arg("-p");
-        }
-        let status = command
-            .arg(&self.genome_file)
-            .args(reads)
-            .stdout(Stdio::from(File::create(&output)?))
-            .status()?;
-        check_bwa_status(status, "mem")?;
-        Ok(output)
-    }
-
     fn prepare_contig_dirs(&mut self, lib_index: usize) -> io::Result<()> {
         let directory = self.get_lib_dir(lib_index)?;
         let kind = self.unsplit_sam_files[lib_index].1;
@@ -280,12 +256,20 @@ impl<'c> DatasetProcessor<'c> {
 
     fn handle_one_library(
         &mut self,
-        reads: &[&Path],
-        interlaced: bool,
+        index: &mut PolishingIndex,
+        reads: ReadFiles<'_>,
         kind: LibraryType,
     ) -> io::Result<()> {
         let lib_index = self.unsplit_sam_files.len();
-        let sam = self.run_bwa_mem(reads, lib_index, interlaced)?;
+        let sam = self.get_lib_dir(lib_index)?.join("tmp.sam");
+        index.map(reads, self.config.max_nthreads, &sam)?;
+        let kind = if self.config.polishing_aligner != PolishingAligner::Bwa
+            && matches!(reads, ReadFiles::Single(_))
+        {
+            LibraryType::SingleReads
+        } else {
+            kind
+        };
         self.unsplit_sam_files.push((sam.clone(), kind));
         self.prepare_contig_dirs(lib_index)?;
         self.split_library(&sam, lib_index, kind != LibraryType::SingleReads)
@@ -301,25 +285,28 @@ impl<'c> DatasetProcessor<'c> {
             for _ in 0..workers {
                 let next = &next;
                 let contigs = &contigs;
-                tasks.push(thread::Builder::new().spawn_scoped(scope, move || {
-                    while let Some(&(name, contig)) =
-                        contigs.get(next.fetch_add(1, Ordering::Relaxed))
-                    {
-                        let mut processor = ContigProcessor::new(
-                            &contig.sam_filenames,
-                            &contig.input_contig_filename,
-                            self.config.strat,
-                        )?;
-                        let changes = processor.process_multiple_sam_files()?;
-                        if contig.contig_length > Self::MIN_CONTIG_LENGTH_FOR_INFO {
-                            eprintln!(
-                                "Contig {} processed with {changes} changes",
-                                String::from_utf8_lossy(name)
-                            );
+                tasks.push(thread::Builder::new().spawn_scoped(
+                    scope,
+                    inherit(move || {
+                        while let Some(&(name, contig)) =
+                            contigs.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
+                            let mut processor = ContigProcessor::new(
+                                &contig.sam_filenames,
+                                &contig.input_contig_filename,
+                                self.config.strat,
+                            )?;
+                            let changes = processor.process_multiple_sam_files()?;
+                            if contig.contig_length > Self::MIN_CONTIG_LENGTH_FOR_INFO {
+                                eprintln!(
+                                    "Contig {} processed with {changes} changes",
+                                    String::from_utf8_lossy(name)
+                                );
+                            }
                         }
-                    }
-                    Ok::<_, io::Error>(())
-                })?);
+                        Ok::<_, io::Error>(())
+                    }),
+                )?);
             }
             let mut result = Ok(());
             for task in tasks {
@@ -359,7 +346,11 @@ impl<'c> DatasetProcessor<'c> {
         create_dir_all(&self.config.work_dir)?;
         create_dir_all(&self.config.output_dir)?;
         self.split_genome()?;
-        self.run_bwa_index()?;
+        let mut index = PolishingIndex::build(
+            self.config.polishing_aligner,
+            &self.genome_file,
+            self.config.max_nthreads,
+        )?;
         let config = self.config;
         for library in config.dataset.libraries() {
             let kind = library.library_type();
@@ -370,15 +361,16 @@ impl<'c> DatasetProcessor<'c> {
                 continue;
             }
             for (left, right) in library.paired_reads() {
-                self.handle_one_library(&[left, right], false, kind)?;
+                self.handle_one_library(&mut index, ReadFiles::Paired { left, right }, kind)?;
             }
             for interlaced in library.interlaced_reads() {
-                self.handle_one_library(&[interlaced], true, kind)?;
+                self.handle_one_library(&mut index, ReadFiles::Interlaced(interlaced), kind)?;
             }
             for single in library.single_reads() {
-                self.handle_one_library(&[single], false, kind)?;
+                self.handle_one_library(&mut index, ReadFiles::Single(single), kind)?;
             }
         }
+        drop(index);
         self.process_contigs()?;
         self.glue_split_contigs()
     }
@@ -412,12 +404,25 @@ fn read_sam_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<boo
     Ok(true)
 }
 
-fn check_bwa_status(status: ExitStatus, command: &str) -> io::Result<()> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "bwa {command} failed with {status}"
-        )))
+fn sam_name(line: &[u8]) -> &[u8] {
+    line.split(|&byte| byte == b'\t').next().unwrap_or_default()
+}
+
+fn read_primary_sam_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    const NON_PRIMARY: u16 = 0x100 | 0x800;
+    while read_sam_line(input, line)? {
+        if line.first() == Some(&b'@') {
+            continue;
+        }
+        let flags: u16 = line
+            .split(|&byte| byte == b'\t')
+            .nth(1)
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid SAM flags"))?;
+        if flags & NON_PRIMARY == 0 {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }

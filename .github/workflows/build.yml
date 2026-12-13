@@ -44,13 +44,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
-          sudo apt-get install -y cmake zlib1g-dev
+          sudo apt-get install -y zlib1g-dev
 
       - name: Build on Linux and macOS
         if: runner.os != 'Windows'
         run: |
           rustup update stable --no-self-update
-          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins --features spades-cli/modern-aligners,spades-cli/sra
 
       - name: Install MinGW build dependencies
         if: runner.os == 'Windows'
@@ -60,11 +60,8 @@ jobs:
           path-type: inherit
           update: true
           install: >-
-            make
             mingw-w64-x86_64-binutils
             mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
             mingw-w64-x86_64-zlib
 
       - name: Build on Windows
@@ -74,8 +71,7 @@ jobs:
           CC: gcc
           CXX: g++
           AR: ar
-          CMAKE_GENERATOR: Ninja
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
-          cargo +stable-x86_64-pc-windows-gnu build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins
+          cargo +stable-x86_64-pc-windows-gnu build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins --features spades-cli/modern-aligners

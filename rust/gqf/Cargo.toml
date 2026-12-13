@@ -1,0 +1,9 @@
+[package]
+name = "spades-gqf"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "SPAdes counting quotient filter"
+
+[dependencies]
+memmap2 = "0.9"

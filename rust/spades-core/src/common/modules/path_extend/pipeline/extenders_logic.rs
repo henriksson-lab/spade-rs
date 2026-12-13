@@ -2,6 +2,8 @@
 // Copyright (c) 2016-2022 Saint Petersburg State University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use crate::common::utils::logger::workflow::eprintln;
+
 use std::{io, sync::Arc};
 
 use crate::common::assembly_graph::core::graph::Graph;

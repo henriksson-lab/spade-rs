@@ -11,6 +11,8 @@ use std::{
 
 use serde_yaml::{Mapping, Value};
 
+use crate::projects::corrector::config_struct::PolishingAligner;
+
 use super::{
     super::{
         options_storage::WorkflowOptions,
@@ -40,7 +42,6 @@ impl CorrectionStage {
         options: &WorkflowOptions,
         files: &SpadesOutputFiles,
         input_dataset_yaml: &Path,
-        bwa: &Path,
         template_root: Option<&Path>,
     ) -> Option<Self> {
         if !options.stages.assemble() || !options.correction.mismatch_correction.unwrap_or_default()
@@ -58,8 +59,7 @@ impl CorrectionStage {
                 temporary_root: temporary_root.clone(),
                 template_root: template_root.map(Path::to_owned),
                 max_threads: options.execution.threads(),
-                bwa: bwa.to_owned(),
-                bwa_subcommand: false,
+                polishing_aligner: options.correction.polishing_aligner.unwrap_or_default(),
             }
         };
         Some(Self {
@@ -81,13 +81,6 @@ impl CorrectionStage {
     pub fn prepare(&self) -> io::Result<[PreparedCorrectionIteration; 2]> {
         Ok([self.iterations[0].prepare()?, self.iterations[1].prepare()?])
     }
-
-    pub fn with_bwa_subcommand(mut self, enabled: bool) -> Self {
-        for iteration in &mut self.iterations {
-            iteration.bwa_subcommand = enabled;
-        }
-        self
-    }
 }
 
 pub struct CorrectionIterationStage {
@@ -99,8 +92,7 @@ pub struct CorrectionIterationStage {
     temporary_root: PathBuf,
     template_root: Option<PathBuf>,
     max_threads: usize,
-    bwa: PathBuf,
-    bwa_subcommand: bool,
+    polishing_aligner: PolishingAligner,
 }
 
 impl CorrectionIterationStage {
@@ -156,7 +148,7 @@ impl CorrectionIterationStage {
                     "corrector config is missing a work_dir path",
                 )
             })?;
-        if self.bwa_subcommand && self.configure_bwa(&mut config)? {
+        if self.configure_bwa(&mut config) {
             serde_yaml::to_writer(File::create(&config_path)?, &config).map_err(invalid_yaml)?;
         }
         Ok(self.prepared(config_path, working_dir))
@@ -187,20 +179,19 @@ impl CorrectionIterationStage {
         ] {
             config.insert(Value::from(key), value);
         }
-        self.configure_bwa(&mut config)?;
+        self.configure_bwa(&mut config);
         serde_yaml::to_writer(File::create(filename)?, &config).map_err(invalid_yaml)
     }
 
-    fn configure_bwa(&self, config: &mut Mapping) -> io::Result<bool> {
-        let bwa = yaml_path(&path::absolute(&self.bwa)?)?;
-        let subcommand = Value::from(self.bwa_subcommand);
-        let changed =
-            config.get("bwa") != Some(&bwa) || config.get("bwa_subcommand") != Some(&subcommand);
-        if changed {
-            config.insert(Value::from("bwa"), bwa);
-            config.insert(Value::from("bwa_subcommand"), subcommand);
+    fn configure_bwa(&self, config: &mut Mapping) -> bool {
+        let removed_path = config.remove("bwa").is_some();
+        let removed_launcher = config.remove("bwa_subcommand").is_some();
+        let aligner = Value::from(self.polishing_aligner.as_str());
+        let changed_aligner = config.get("polishing_aligner") != Some(&aligner);
+        if changed_aligner {
+            config.insert(Value::from("polishing_aligner"), aligner);
         }
-        Ok(changed)
+        removed_path || removed_launcher || changed_aligner
     }
 }
 

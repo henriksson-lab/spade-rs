@@ -13,8 +13,9 @@ use serde_yaml::{Mapping, Value};
 
 use crate::{
     common::{
-        configs::config_common::InfoTree, library::library_fwd::LibraryType,
-        utils::memory_limit::ScopedMemoryLimit,
+        configs::config_common::InfoTree,
+        library::library_fwd::LibraryType,
+        utils::{logger::workflow::eprintln, memory_limit::StageMemoryLimit},
     },
     projects::{hammer, ionhammer},
 };
@@ -297,6 +298,10 @@ pub struct PreparedErrorCorrection {
 
 impl PreparedErrorCorrection {
     pub fn run_tool(&self) -> io::Result<()> {
+        self.run_tool_with_limits(false)
+    }
+
+    pub(crate) fn run_tool_with_limits(&self, in_process: bool) -> io::Result<()> {
         match self.tool {
             CorrectionTool::BayesHammer => {
                 eprintln!("BayesHammer");
@@ -305,7 +310,7 @@ impl PreparedErrorCorrection {
                     hammer::config_struct_hammer::HammerConfig::from_path(&self.config_path)?;
                 let memory =
                     usize::try_from(config.general_hard_memory_limit).map_err(io::Error::other)?;
-                let _limit = ScopedMemoryLimit::set(memory)?;
+                let _limit = StageMemoryLimit::set(memory, in_process)?;
                 hammer::main::run(&mut config)
             }
             CorrectionTool::IonHammer => {
@@ -313,7 +318,7 @@ impl PreparedErrorCorrection {
                 eprintln!("Loading config from {}", self.config_path.display());
                 let mut config =
                     ionhammer::config_struct::HammerConfig::from_path(&self.config_path)?;
-                let _limit = ScopedMemoryLimit::set(config.hard_memory_limit as usize)?;
+                let _limit = StageMemoryLimit::set(config.hard_memory_limit as usize, in_process)?;
                 ionhammer::main::run(&mut config)
             }
         }

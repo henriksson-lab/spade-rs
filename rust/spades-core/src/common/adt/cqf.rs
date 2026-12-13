@@ -2,85 +2,37 @@
 // All Rights Reserved
 // See file LICENSE for details.
 
-use std::ffi::c_void;
 use std::io;
-use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard, TryLockError};
+
+use spades_gqf::QuotientFilter;
 
 pub type Digest = u64;
 
-unsafe extern "C" {
-    fn spades_gqf_new(slots: u64, hash_bits: u32, seed: u32) -> *mut c_void;
-    fn spades_gqf_drop(filter: *mut c_void);
-    fn spades_gqf_occupied_slots(filter: *const c_void) -> u64;
-    fn spades_gqf_distinct(filter: *const c_void) -> u64;
-    fn spades_gqf_merge(destination: *mut c_void, source: *mut c_void) -> bool;
-    fn qf_reset(filter: *mut c_void);
-    fn qf_insert(
-        filter: *mut c_void,
-        key: u64,
-        value: u64,
-        count: u64,
-        lock: bool,
-        spin: bool,
-    ) -> bool;
-    fn qf_insert_capped(filter: *mut c_void, key: u64, cap: u64, lock: bool, spin: bool) -> bool;
-    fn qf_count_key_value(filter: *const c_void, key: u64, value: u64, lock: bool) -> u64;
-}
-
-struct NativeFilter(NonNull<c_void>);
-
-// SAFETY: The pointer uniquely owns its native allocation. All calls using
-// this allocation occur with exclusive access through the filter mutex.
-unsafe impl Send for NativeFilter {}
-
-impl NativeFilter {
-    fn new(slots: u64, hash_bits: u32, seed: u32) -> io::Result<Self> {
-        let remainder = hash_bits.checked_sub(slots.trailing_zeros());
-        if !cfg!(target_endian = "little")
-            || !slots.is_power_of_two()
-            || hash_bits >= 64
-            || !remainder.is_some_and(|bits| (2..=56).contains(&bits))
-            || slots > usize::MAX as u64 / 16
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported counting quotient filter geometry",
-            ));
-        }
-        // SAFETY: Geometry was checked above, and the bridge returns a
-        // uniquely owned allocation or a null pointer.
-        NonNull::new(unsafe { spades_gqf_new(slots, hash_bits, seed) })
-            .map(Self)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+fn new_filter(slots: u64, hash_bits: u32, seed: u32) -> io::Result<QuotientFilter> {
+    let remainder = hash_bits.checked_sub(slots.trailing_zeros());
+    if !cfg!(target_endian = "little")
+        || !slots.is_power_of_two()
+        || hash_bits >= 64
+        || !remainder.is_some_and(|bits| (2..=56).contains(&bits))
+        || slots > usize::MAX as u64 / 16
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported counting quotient filter geometry",
+        ));
     }
-
-    fn as_ptr(&self) -> *mut c_void {
-        self.0.as_ptr()
-    }
-
-    fn merge(&mut self, source: &mut Self) -> bool {
-        // SAFETY: Both filters are distinct and exclusively borrowed.
-        unsafe { spades_gqf_merge(self.as_ptr(), source.as_ptr()) }
-    }
-}
-
-impl Drop for NativeFilter {
-    fn drop(&mut self) {
-        // SAFETY: The native allocation belongs to this instance alone.
-        unsafe { spades_gqf_drop(self.as_ptr()) }
-    }
+    QuotientFilter::new(slots, hash_bits, 0, seed)
 }
 
 struct FilterState {
-    native: NativeFilter,
+    filter: QuotientFilter,
     insertions: usize,
 }
 
 impl FilterState {
     fn clear(&mut self) {
-        // SAFETY: Exclusive access covers the native filter for this call.
-        unsafe { qf_reset(self.native.as_ptr()) };
+        self.filter.reset();
         self.insertions = 0;
     }
 }
@@ -89,6 +41,17 @@ pub struct Cqf {
     state: Mutex<FilterState>,
     num_slots: u64,
     num_hash_bits: u32,
+}
+
+pub(crate) struct FrozenCqf {
+    filter: QuotientFilter,
+    range_mask: u64,
+}
+
+impl FrozenCqf {
+    pub(crate) fn lookup(&self, digest: Digest) -> u64 {
+        self.filter.count_key_value(digest & self.range_mask, 0)
+    }
 }
 
 impl Cqf {
@@ -110,7 +73,7 @@ impl Cqf {
     fn with_seed(num_slots: u64, num_hash_bits: u32, seed: u32) -> io::Result<Self> {
         Ok(Self {
             state: Mutex::new(FilterState {
-                native: NativeFilter::new(num_slots, num_hash_bits, seed)?,
+                filter: new_filter(num_slots, num_hash_bits, seed)?,
                 insertions: 0,
             }),
             num_slots,
@@ -139,15 +102,13 @@ impl Cqf {
             return false;
         };
         let key = digest & self.range_mask();
-        // SAFETY: The guard grants exclusive access. Rust performs locking.
-        let inserted = unsafe {
-            let native = state.native.as_ptr();
-            count == 0
-                || qf_count_key_value(native, key, 0, false)
-                    .checked_add(count)
-                    .is_some()
-                    && qf_insert(native, key, 0, count, false, false)
-        };
+        let inserted = count == 0
+            || state
+                .filter
+                .count_key_value(key, 0)
+                .checked_add(count)
+                .is_some()
+                && state.filter.insert(key, 0, count);
         if inserted {
             state.insertions = state.insertions.wrapping_add(1);
         }
@@ -156,19 +117,21 @@ impl Cqf {
 
     /// Returns false if the count needed inserting and the filter was busy or full.
     pub fn add_capped(&self, digest: Digest, cap: u64, lock: bool, spin: bool) -> bool {
-        let Some(state) = self.lock_for_insert(lock, spin) else {
+        let Some(mut state) = self.lock_for_insert(lock, spin) else {
             return false;
         };
-        // SAFETY: The guard grants exclusive access. Rust performs locking.
-        unsafe {
-            qf_insert_capped(
-                state.native.as_ptr(),
-                digest & self.range_mask(),
-                cap,
-                false,
-                false,
-            )
+        state.filter.insert_capped(digest & self.range_mask(), cap)
+    }
+
+    pub(crate) fn add_capped_batch(&self, digests: &[Digest], cap: u64) -> bool {
+        let mut state = self.lock();
+        let mask = self.range_mask();
+        let mut complete = true;
+        for &digest in digests {
+            // Continue after a failed insertion, as in the single-key path.
+            complete &= state.filter.insert_capped(digest & mask, cap);
         }
+        complete
     }
 
     pub fn expand(&mut self) -> io::Result<()> {
@@ -178,17 +141,17 @@ impl Cqf {
                 "counting quotient filter too large",
             )
         })?;
-        let mut next = NativeFilter::new(slots, self.num_hash_bits, 239)?;
+        let mut next = new_filter(slots, self.num_hash_bits, 239)?;
         let state = self
             .state
             .get_mut()
             .expect("counting quotient filter mutex");
-        if !next.merge(&mut state.native) {
+        if !next.merge_from(&mut state.filter) {
             return Err(io::Error::other(
                 "counting quotient filter expansion failed",
             ));
         }
-        state.native = next;
+        state.filter = next;
         self.num_slots = slots;
         Ok(())
     }
@@ -202,7 +165,7 @@ impl Cqf {
             .state
             .get_mut()
             .expect("counting quotient filter mutex");
-        if !self.lock().native.merge(&mut other.native) {
+        if !self.lock().filter.merge_from(&mut other.filter) {
             return false;
         }
         other.clear();
@@ -234,21 +197,29 @@ impl Cqf {
     }
 
     pub fn occupied_slots(&self) -> u64 {
-        let state = self.lock();
-        // SAFETY: The native allocation remains live and guarded for this call.
-        unsafe { spades_gqf_occupied_slots(state.native.as_ptr()) }
+        self.lock().filter.metadata().noccupied_slots
     }
 
     pub fn distinct(&self) -> u64 {
-        let state = self.lock();
-        // SAFETY: The native allocation remains live and guarded for this call.
-        unsafe { spades_gqf_distinct(state.native.as_ptr()) }
+        self.lock().filter.metadata().ndistinct_elts
     }
 
     pub fn lookup(&self, digest: Digest, _lock: bool) -> u64 {
-        let state = self.lock();
-        // SAFETY: The guard grants exclusive access. Rust performs locking.
-        unsafe { qf_count_key_value(state.native.as_ptr(), digest & self.range_mask(), 0, false) }
+        self.lock()
+            .filter
+            .count_key_value(digest & self.range_mask(), 0)
+    }
+
+    pub(crate) fn freeze(self) -> FrozenCqf {
+        let range_mask = self.range_mask();
+        let state = self
+            .state
+            .into_inner()
+            .expect("counting quotient filter mutex");
+        FrozenCqf {
+            filter: state.filter,
+            range_mask,
+        }
     }
 }
 

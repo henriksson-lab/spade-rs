@@ -27,6 +27,8 @@ macro_rules! tools {
 tools! {
     binspreader: "binspreader", "binspreader";
     bwa: "bwa", "spades-bwa";
+    #[cfg(feature = "modern-aligners")]
+    bwa_mem2: "bwa-mem2", "bwa-mem2";
     cds_mapping_stats: "cds-mapping-stats", "cds-mapping-stats";
     cds_subgraphs: "cds-subgraphs", "cds-subgraphs";
     contig_abundance_counter: "contig-abundance-counter", "contig_abundance_counter";
@@ -47,6 +49,8 @@ tools! {
     kmer_multiplicity_counter: "kmer-multiplicity-counter", "kmer_multiplicity_counter";
     kmercount: "kmercount", "spades-kmercount";
     mag_improve: "mag-improve", "mag-improve";
+    #[cfg(feature = "modern-aligners")]
+    minibwa: "minibwa", "minibwa";
     online_vis: "online-vis", "online_vis";
     open_event_graph: "open-event-graph", "open_event_graph";
     pathracer: "pathracer", "pathracer";
@@ -58,6 +62,17 @@ tools! {
     splitter: "splitter", "splitter";
     stats: "stats", "stats";
     unitig_coverage: "unitig-coverage", "unitig-coverage";
+}
+
+#[cfg(feature = "modern-aligners")]
+fn utf8_args(program: &str, args: ToolArgs) -> Option<Vec<String>> {
+    std::iter::once(Some(program.to_owned()))
+        .chain(args.map(|arg| arg.into_string().ok()))
+        .collect::<Option<Vec<_>>>()
+        .or_else(|| {
+            eprintln!("{program} arguments must be UTF-8");
+            None
+        })
 }
 
 pub(crate) fn add_subcommands(command: Command) -> Command {
