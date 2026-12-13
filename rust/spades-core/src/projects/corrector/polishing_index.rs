@@ -1,9 +1,11 @@
 use std::io;
 use std::path::Path;
 
-use crate::common::alignment::bwa_polishing;
 #[cfg(feature = "modern-aligners")]
-use crate::common::alignment::{bwa_mem2, minibwa};
+use crate::common::alignment::bwa_mem2;
+#[cfg(feature = "legacy-bwa")]
+use crate::common::alignment::bwa_polishing;
+use crate::common::alignment::minibwa;
 
 use super::config_struct::PolishingAligner;
 
@@ -21,10 +23,10 @@ pub struct PolishingIndex {
 }
 
 enum Backend {
+    #[cfg(feature = "legacy-bwa")]
     Bwa(bwa_polishing::ReferenceIndex),
     #[cfg(feature = "modern-aligners")]
     BwaMem2(bwa_mem2::ReferenceIndex),
-    #[cfg(feature = "modern-aligners")]
     Minibwa(minibwa::ReferenceIndex),
 }
 
@@ -33,23 +35,19 @@ impl PolishingIndex {
     pub fn build(aligner: PolishingAligner, reference: &Path, threads: usize) -> io::Result<Self> {
         let threads = threads.max(1);
         let index = match aligner {
+            #[cfg(feature = "legacy-bwa")]
             PolishingAligner::Bwa => Backend::Bwa(bwa_polishing::ReferenceIndex::build(reference)?),
             #[cfg(feature = "modern-aligners")]
             PolishingAligner::BwaMem2 => {
                 Backend::BwaMem2(bwa_mem2::ReferenceIndex::build(reference, threads)?)
             }
-            #[cfg(feature = "modern-aligners")]
             PolishingAligner::Minibwa => {
                 Backend::Minibwa(minibwa::ReferenceIndex::build(reference, threads)?)
             }
+            #[cfg(not(feature = "legacy-bwa"))]
+            PolishingAligner::Bwa => return Err(unavailable(aligner, "legacy-bwa")),
             #[cfg(not(feature = "modern-aligners"))]
-            _ => {
-                let _ = threads;
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the selected polishing aligner requires the modern-aligners feature",
-                ));
-            }
+            PolishingAligner::BwaMem2 => return Err(unavailable(aligner, "modern-aligners")),
         };
         Ok(Self { index })
     }
@@ -74,11 +72,22 @@ impl PolishingIndex {
         };
         let threads = threads.max(1);
         match &mut self.index {
+            #[cfg(feature = "legacy-bwa")]
             Backend::Bwa(index) => index.map_files(reads, interlaced, threads, output),
             #[cfg(feature = "modern-aligners")]
             Backend::BwaMem2(index) => index.map_files(reads, interlaced, threads, output),
-            #[cfg(feature = "modern-aligners")]
             Backend::Minibwa(index) => index.map_files(reads, interlaced, threads, output),
         }
     }
+}
+
+#[cfg(not(all(feature = "legacy-bwa", feature = "modern-aligners")))]
+fn unavailable(aligner: PolishingAligner, feature: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "the {} polishing aligner requires the {feature} feature",
+            aligner.as_str()
+        ),
+    )
 }

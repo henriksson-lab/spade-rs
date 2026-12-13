@@ -62,13 +62,15 @@ fn internal_stage(args: &[OsString]) -> io::Result<()> {
 fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
     let options = invocation.options;
     if let Some(aligner) = options.correction.polishing_aligner
-        && aligner != spades_core::projects::corrector::config_struct::PolishingAligner::Bwa
-        && !cfg!(feature = "modern-aligners")
+        && let Some(feature) = aligner.missing_feature()
         && !options.execution.only_generate_config.unwrap_or_default()
     {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "this SPAdes build requires the modern-aligners feature for the selected polishing aligner",
+            format!(
+                "the {} polishing aligner requires the {feature} feature",
+                aligner.as_str()
+            ),
         ));
     }
     let executable = env::current_exe()?;

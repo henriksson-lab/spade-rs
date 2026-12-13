@@ -10,11 +10,11 @@ A Rust port of [SPAdes](https://github.com/ablab/spades) `4.4.0-dev`, a genome a
 
 This LLM-assisted port aims to reproduce the pinned SPAdes outputs. The source layout and function names follow upstream where practical so changes can be audited against the original. The Rust library lets applications call stages directly, capture their logs, and reuse loaded indexes. See the [SPAdes manual](https://ablab.github.io/spades/) for assembly guidance and report port-specific bugs in the [spade-rs issue tracker](https://github.com/henriksson-lab/spade-rs/issues).
 
-The default build still links pinned BWA C code and zlib for graph mapping, polishing, and the standalone BWA tool. [Compatibility and known differences](COMPATIBILITY.md)
+The default build uses minibwa for read-to-graph alignment and polishing. The `legacy-bwa` feature restores the pinned BWA C implementation for compatibility runs. [Compatibility and known differences](COMPATIBILITY.md)
 
 ## Installation
 
-From a checkout, install a C toolchain and zlib development headers, then build the launcher.
+Build the launcher from a checkout.
 
 ```sh
 git submodule update --init spades
@@ -25,7 +25,8 @@ The executable is `rust/target/release/spades`. See the [build and packaging ins
 
 | Cargo feature | Enables |
 | --- | --- |
-| `modern-aligners` | Optional minibwa and BWA-MEM2 backends for post-assembly polishing |
+| `legacy-bwa` | Pinned BWA for graph mapping and default polishing, plus the `spades bwa` tool. Requires a C toolchain and zlib. |
+| `modern-aligners` | Optional BWA-MEM2 backend for post-assembly polishing |
 | `mpi` | Native MPI support and the `spades hpc` subcommand |
 | `sra` | Reading local `.sra` archives on Unix through an installed NCBI VDB/NGS shared library |
 
@@ -37,9 +38,9 @@ spades --meta -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o metagenome
 spades --rna -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o transcriptome
 ```
 
-With `modern-aligners` enabled, choose a polishing backend with `--careful --polishing-aligner minibwa` or `--careful --polishing-aligner bwa-mem2`. Bundled BWA is the default for upstream compatibility. The alternative aligners can produce different corrections. [minibwa-rs](https://github.com/henriksson-lab/minibwa-rs) · [bwa-mem2-pure-rs](https://github.com/henriksson-lab/bwa-mem2-pure-rs)
+Use `--careful` to enable polishing. Select `--polishing-aligner bwa-mem2` with `modern-aligners`, or `--polishing-aligner bwa` with `legacy-bwa`. Alignment and polishing results can differ between backends. [minibwa-rs](https://github.com/henriksson-lab/minibwa-rs) · [bwa-mem2-pure-rs](https://github.com/henriksson-lab/bwa-mem2-pure-rs)
 
-Run `spades --help` for assembly options and standalone tools such as `spades hammer`, `spades kmercount`, and `spades bwa`. Former tool names work as subcommand aliases where the spelling changed. Assembly outputs include contig and scaffold FASTAs and assembly graphs. Consult the [upstream output documentation](https://ablab.github.io/spades/output.html) for the files from each mode.
+Run `spades --help` for assembly options and standalone tools such as `spades hammer`, `spades kmercount`, and `spades minibwa`. Former tool names work as subcommand aliases where the spelling changed. Assembly outputs include contig and scaffold FASTAs and assembly graphs. Consult the [upstream output documentation](https://ablab.github.io/spades/output.html) for the files from each mode.
 
 ## Library API
 
@@ -53,7 +54,7 @@ use spades_core::projects::corrector::{
 };
 
 fn map_samples() -> io::Result<()> {
-    let mut index = PolishingIndex::build(PolishingAligner::Bwa, Path::new("reference.fa"), 8)?;
+    let mut index = PolishingIndex::build(PolishingAligner::Minibwa, Path::new("reference.fa"), 8)?;
     for (reads, sam) in [("sample_a.fq.gz", "sample_a.sam"), ("sample_b.fq.gz", "sample_b.sam")] {
         index.map(ReadFiles::Single(Path::new(reads)), 8, Path::new(sam))?;
     }
@@ -82,11 +83,11 @@ rust/target/release/spades --test
 python3 tests/real-data/run.py --spades rust/target/release/spades --fixture-dir /path/to/fixture-cache
 ```
 
-The real-data runner compares output hashes for public E. coli isolate restart and yeast RNA-seq fixtures. See the [fixture guide](tests/real-data/README.md) for cache setup and [porting status](PORTING_STATUS.md) for the larger parity record.
+Build with `--features legacy-bwa` for the pinned compatibility checks. The real-data runner compares output hashes for public E. coli isolate restart and yeast RNA-seq fixtures. See the [fixture guide](tests/real-data/README.md) for cache setup and [porting status](PORTING_STATUS.md) for the larger parity record.
 
 ## Performance
 
-A release comparison on 200,000 BMock12 read pairs at eight threads reproduced all 17 checked files. The reported upstream time is the refreshed run on the same host.
+A release comparison on 200,000 BMock12 read pairs at eight threads using legacy BWA reproduced all 17 checked files. The reported upstream time is the refreshed run on the same host.
 
 | Build | Wall time | Peak RSS |
 | --- | ---: | ---: |
@@ -97,15 +98,14 @@ See the [assembly benchmarks](PORTING_STATUS.md#bmock12-one--and-eight-thread-be
 
 ## Remaining work
 
-- [ ] Port legacy BWA to Rust and verify graph mapping, alignment, and polishing parity.
-- [ ] Keep optional host integrations explicit. MPI and Slurm use system launchers. The interactive `spades online-vis` command `show_position` writes a DOT file and opens it with `xdg-open`.
+- [ ] Keep optional host integrations explicit. MPI and Slurm use system launchers.
 
 WebAssembly support is deferred.
 
 ## License
 
-[GNU General Public License v2.0](spades/GPLv2.txt). See the [build instructions](PORTING_PLAN.md#building-the-rust-launcher) for third-party notices.
+[GNU General Public License v2.0](https://spdx.org/licenses/GPL-2.0-only.html). See the [build instructions](PORTING_PLAN.md#building-the-rust-launcher) for third-party notices.
 
 ## Citing
 
-Cite the [SPAdes publication](https://doi.org/10.1002/cpbi.102) and record the spade-rs Git revision you used. The [upstream README](spades/README.md) lists citations for specific assembly modes.
+Cite the [SPAdes publication](https://doi.org/10.1002/cpbi.102) and record the spade-rs Git revision you used. See the [SPAdes citation guide](https://ablab.github.io/spades/citation.html) for papers on specific assembly modes.

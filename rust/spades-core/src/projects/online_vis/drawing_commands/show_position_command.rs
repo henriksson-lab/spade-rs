@@ -9,7 +9,7 @@ use super::{draw_position_command::vertex_at_position, drawing_command::show_pic
 
 pub const SHOW_POSITION: Command = Command::local(
     "show_position",
-    "show_position <position> [--rc]\nDraw and open the graph neighborhood of a reference k-mer.",
+    "show_position <position> [--rc]\nWrite the graph neighborhood of a reference k-mer to a DOT file.",
     1,
     show_position,
 );

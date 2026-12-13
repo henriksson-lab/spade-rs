@@ -6,9 +6,10 @@ use std::process::Command;
 
 fn main() {
     build_kmer_bounds();
-    let upstream = Path::new("../../spades/ext");
-    let include = upstream.join("include");
-    build_bwa(upstream, &include);
+    if env::var_os("CARGO_FEATURE_LEGACY_BWA").is_some() {
+        let upstream = Path::new("../../spades/ext");
+        build_bwa(upstream, &upstream.join("include"));
+    }
     if env::var_os("CARGO_FEATURE_MPI").is_some() {
         build_mpi();
     }
@@ -172,7 +173,10 @@ fn build_bwa(upstream: &Path, include: &Path) {
             // This unused debug pointer is the sole shared write in the batch
             // mapping entry point. Remove it for concurrent typed callers.
             let contents = contents
-                .replace("static const bntseq_t *global_bns = 0; // for debugging only\n", "")
+                .replace(
+                    "static const bntseq_t *global_bns = 0; // for debugging only\n",
+                    "",
+                )
                 .replace("\tglobal_bns = bns;\n", "");
             assert!(!contents.contains("global_bns"));
             let out = env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR");

@@ -70,7 +70,7 @@ After cloning the port, initialize the upstream source submodule with `git submo
 
 GitHub Actions builds the release library and binaries on Linux, Apple Silicon macOS, Intel macOS, and 64-bit Windows. The Windows job uses the Rust GNU toolchain and MinGW. The matrix enables the alternative polishing backends on all platforms and the SRA reader on Unix.
 
-Build the single `spades` executable from the workspace. The build uses the pinned `spades/` checkout for vendored native code and bundled assets. The release build was verified with Rust 1.98.1, and its locked dependencies require Rust 1.88 or later on Linux. Install a C toolchain and zlib development headers. Cargo builds the vendored BWA C code. The optional MPI feature also builds a C bridge.
+Build the single `spades` executable from the workspace. The build uses the pinned `spades/` checkout for bundled assets and optional native code. The release build was verified with Rust 1.98.1, and its locked dependencies require Rust 1.88 or later on Linux. The `legacy-bwa` feature builds vendored BWA C code and requires a C toolchain and zlib development headers. The optional MPI feature builds a C bridge.
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --release --locked --bin spades
@@ -79,7 +79,7 @@ install -m 755 rust/target/release/spades "$spades_prefix/bin/"
 install -m 644 spades/LICENSE spades/GPLv2.txt spades/VERSION "$spades_prefix/share/spades/"
 ```
 
-The default Linux build of `spades` links the system zlib runtime for BWA. Include zlib in stripped-down runtime images.
+Linux packages built with `legacy-bwa` need the system zlib runtime.
 
 Run the notice stager from the build checkout when preparing a binary package. It uses `jq`, the exact build's Rust toolchain, and the locked Cargo sources already cached by the build. It collects the upstream, vendored, Cargo, and static Rust library notices under `share/spades/licenses`. For a cross-build, pass the Cargo target as the second argument. The stager reports any missing source texts. [Supplemental notice provenance](rust/release-notices/SOURCES.md)
 

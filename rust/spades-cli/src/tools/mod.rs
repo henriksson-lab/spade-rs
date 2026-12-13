@@ -26,6 +26,7 @@ macro_rules! tools {
 
 tools! {
     binspreader: "binspreader", "binspreader";
+    #[cfg(feature = "legacy-bwa")]
     bwa: "bwa", "spades-bwa";
     #[cfg(feature = "modern-aligners")]
     bwa_mem2: "bwa-mem2", "bwa-mem2";
@@ -49,7 +50,6 @@ tools! {
     kmer_multiplicity_counter: "kmer-multiplicity-counter", "kmer_multiplicity_counter";
     kmercount: "kmercount", "spades-kmercount";
     mag_improve: "mag-improve", "mag-improve";
-    #[cfg(feature = "modern-aligners")]
     minibwa: "minibwa", "minibwa";
     online_vis: "online-vis", "online_vis";
     open_event_graph: "open-event-graph", "open_event_graph";
@@ -64,7 +64,6 @@ tools! {
     unitig_coverage: "unitig-coverage", "unitig-coverage";
 }
 
-#[cfg(feature = "modern-aligners")]
 fn utf8_args(program: &str, args: ToolArgs) -> Option<Vec<String>> {
     std::iter::once(Some(program.to_owned()))
         .chain(args.map(|arg| arg.into_string().ok()))

@@ -34,13 +34,22 @@ pub struct CorrectorConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolishingAligner {
-    #[default]
+    #[cfg_attr(feature = "legacy-bwa", default)]
     Bwa,
     BwaMem2,
+    #[cfg_attr(not(feature = "legacy-bwa"), default)]
     Minibwa,
 }
 
 impl PolishingAligner {
+    pub fn missing_feature(self) -> Option<&'static str> {
+        match self {
+            Self::Bwa if !cfg!(feature = "legacy-bwa") => Some("legacy-bwa"),
+            Self::BwaMem2 if !cfg!(feature = "modern-aligners") => Some("modern-aligners"),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bwa => "bwa",
@@ -66,7 +75,7 @@ struct ConfigFile {
     #[serde(default)]
     bwa_subcommand: bool,
     #[serde(default)]
-    polishing_aligner: PolishingAligner,
+    polishing_aligner: Option<PolishingAligner>,
     #[serde(default = "current_directory")]
     log_filename: PathBuf,
 }
@@ -107,7 +116,13 @@ impl CorrectorConfig {
             output_dir: file.output_dir,
             max_nthreads: file.max_nthreads.min(available),
             strat: file.strategy,
-            polishing_aligner: file.polishing_aligner,
+            polishing_aligner: file.polishing_aligner.unwrap_or_else(|| {
+                if file.bwa_subcommand {
+                    PolishingAligner::Bwa
+                } else {
+                    PolishingAligner::default()
+                }
+            }),
             log_filename: file.log_filename,
         })
     }

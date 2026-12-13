@@ -12,11 +12,11 @@ flate2 = "1.1.11"
 hmmer-pure-rs = { path = "../vendor/hmmer-pure-rs", default-features = false }
 libc = "0.2"
 memmap2 = "0.9"
-minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs.git", rev = "0f4b719b46c8c232ea25ea22f628e4632d037277", optional = true }
+minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs.git", rev = "0f4b719b46c8c232ea25ea22f628e4632d037277" }
 noodles-bam = "0.88"
 noodles-sam = "0.84"
 page_size = "0.6"
-rayon = { version = "1", optional = true }
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9.34"
@@ -37,4 +37,5 @@ cc = "1"
 expensive-checks = []
 mpi = []
 sra = []
-modern-aligners = ["dep:bwa-mem2-pure-rs", "dep:minibwa-rs", "dep:rayon"]
+legacy-bwa = []
+modern-aligners = ["dep:bwa-mem2-pure-rs"]

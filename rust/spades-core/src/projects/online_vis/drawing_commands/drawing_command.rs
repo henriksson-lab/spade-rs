@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use std::fs::create_dir_all;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
 
 use crate::common::alignment::sequence_mapper_fwd::SequenceMapper;
 use crate::common::assembly_graph::{
@@ -190,15 +189,7 @@ pub fn show_picture(
     label: &str,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let path = draw_picture(env, vertex, label, out)?;
-    let mut viewer = Process::new("xdg-open")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || viewer.wait());
-    Ok(())
+    draw_picture(env, vertex, label, out).map(|_| ())
 }
 
 pub fn draw_vertex(

@@ -138,7 +138,7 @@ Validate the mode, library composition, and requested products before consuming 
 
 ## Reuse a reference index
 
-Use `PolishingIndex` to build a reference once and align several samples against it. Select `Bwa` for the upstream-compatible backend, or enable `modern-aligners` for `BwaMem2` and `Minibwa`. Each alignment takes a thread budget and accepts single-end, two-file paired, or interlaced reads.
+Use `PolishingIndex` to build a reference once and align several samples against it. The default backend is `Minibwa`. Enable `legacy-bwa` for the upstream-compatible `Bwa` backend or `modern-aligners` for `BwaMem2`. Each alignment takes a thread budget and accepts single-end, two-file paired, or interlaced reads.
 
 ```rust,ignore
 use std::{io, path::Path};
@@ -149,7 +149,7 @@ use spades_core::projects::corrector::{
 
 fn map_samples() -> io::Result<()> {
     let mut reference = PolishingIndex::build(
-        PolishingAligner::Bwa,
+        PolishingAligner::Minibwa,
         Path::new("reference.fa"),
         8,
     )?;

@@ -9,13 +9,14 @@ autobins = false
 bwa-mem2-pure-rs = { version = "0.2.2", optional = true }
 clap = { version = "4.6.1", features = ["string"] }
 libc = "0.2"
-minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs.git", rev = "0f4b719b46c8c232ea25ea22f628e4632d037277", optional = true }
+minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs.git", rev = "0f4b719b46c8c232ea25ea22f628e4632d037277" }
 spades-core = { path = "../spades-core" }
 
 [features]
 mpi = ["spades-core/mpi"]
 sra = ["spades-core/sra"]
-modern-aligners = ["dep:bwa-mem2-pure-rs", "dep:minibwa-rs", "spades-core/modern-aligners"]
+legacy-bwa = ["spades-core/legacy-bwa"]
+modern-aligners = ["dep:bwa-mem2-pure-rs", "spades-core/modern-aligners"]
 
 [[bin]]
 name = "spades"

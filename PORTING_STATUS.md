@@ -825,3 +825,29 @@ The BWA row at one thread is the range of two runs per version. The other
 rows report a single run per version. The workspace linked the launcher with
 all three backends on Linux and cross-linked it for Windows GNU x86-64 and
 macOS ARM64. The build matrix now includes the optional backends.
+
+## Minibwa default and optional legacy BWA
+
+The default build uses minibwa for BWA-based graph mapping and polishing.
+The `legacy-bwa` build preserves the pinned MEM1 graph mapper, default
+polisher, and standalone `spades bwa` command. The default executable has
+no legacy BWA symbols or system zlib dependency.
+
+The bundled careful workflow and polishing of 2,048 real ERR022075 pairs
+matched the previous explicit minibwa path. Direct graph mapping of forward
+and reverse exact reads matched the legacy control. The hybrid gap fixture
+closed a 130-base short-read gap at 1 and 8 threads and matched all nine
+checked legacy artifacts. On the real E. coli graph and 2,048 ERR022075 pairs,
+minibwa emitted 763 paired link rows and legacy BWA emitted 772. Each backend
+was deterministic across the two thread counts in this fixture.
+
+| Graph mapping, including index construction | Legacy wall time | Minibwa wall time | Legacy peak RSS | Minibwa peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 thread | 2.75 s | 1.04 s | 58.1 MiB | 61.3 MiB |
+| 8 threads | 2.73 s | 0.93 s | 57.8 MiB | 60.9 MiB |
+
+The pinned-output real-data CI job builds with `legacy-bwa`.
+The compatibility build also matched the previous legacy paired-link table
+on the real fixture and all nine hybrid artifacts at both thread counts.
+The default launcher passed compile checks for macOS ARM64 and Windows GNU
+x86-64.

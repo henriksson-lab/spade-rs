@@ -11,7 +11,7 @@ Run the **Real-data parity** workflow manually from GitHub Actions to build the 
 
 ## Run with a cached fixture directory
 
-From the repository root, pass the directory containing the named FASTQ files and the release executable. Python 3 is used by the test harness. The Rust executable runs its normal CLI.
+Build the release executable with `--features legacy-bwa` for comparison with the pinned aligner. From the repository root, pass the directory containing the named FASTQ files and the release executable. Python 3 is used by the test harness. The Rust executable runs its normal CLI.
 
 ```sh
 python3 tests/real-data/run.py \

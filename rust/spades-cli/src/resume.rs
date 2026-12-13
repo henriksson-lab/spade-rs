@@ -299,11 +299,18 @@ fn normalized_argv(program: &str, options: &WorkflowOptions) -> ParseResult<Vec<
         correction.disable_gzip_output,
     );
     push_toggle(&mut argv, "careful", correction.careful);
-    push_optional(
-        &mut argv,
-        "polishing-aligner",
-        correction.polishing_aligner.map(|aligner| aligner.as_str()),
-    );
+    if options.stages.assemble()
+        && correction
+            .mismatch_correction
+            .or(correction.careful)
+            .unwrap_or_default()
+    {
+        push_value(
+            &mut argv,
+            "polishing-aligner",
+            correction.polishing_aligner.unwrap_or_default().as_str(),
+        );
+    }
     push_toggle(
         &mut argv,
         "mismatch-correction",

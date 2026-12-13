@@ -57,9 +57,9 @@ Map sequencing reads or contigs to a de Bruijn graph.
   --bin-load         Reuse binary reads in the scratch directory
   --hic              Aggregate paired links in Hi-C mode
   -Xillumina | -Xpacbio | -Xintractg | -Xhic
-                     BWA alignment mode for contigs and short reads
+                     Alignment mode for contigs and short reads
   -Rdefault | -Rall | -Rprimary | -Rquality
-                     BWA alignments to retain
+                     Graph alignments to retain
   -h, --help         Show help";
 
 const PACKAGE_VERSION: &str = include_str!("../../../../../spades/VERSION");
@@ -161,7 +161,7 @@ fn process_contigs(
     let listener = LongReadMapper::new(graph, paths, trusted_paths, library.library_type());
     notifier.subscribe(&listener, 0)?;
 
-    eprintln!("Mapping using BWA-mem mapper");
+    eprintln!("Mapping reads to graph edges");
     let mapper = BwaReadMapper::new(graph, mode, retain)?;
     let mut streams = single_easy_readers(library, false, false, false, FileReadFlags::default())?;
     notifier.process_library(&mut streams, &mapper, threads)
