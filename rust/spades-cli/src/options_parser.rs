@@ -15,6 +15,7 @@ use clap::{
 use spades_core::projects::corrector::config_struct::PolishingAligner;
 use spades_core::{
     common::{
+        alignment::bwa_index::GraphAligner,
         library::library_fwd::{LibraryOrientation, LibraryType},
         pipeline::stage::Checkpoints,
         utils::logger::error_codes::ErrorCodes,
@@ -352,7 +353,19 @@ fn make_command(show_hidden: bool, restored: bool) -> Command {
             Arg::new("polishing-aligner")
                 .long("polishing-aligner")
                 .value_parser(["bwa", "bwa-mem2", "minibwa"])
-                .help("Aligner for post-assembly mismatch correction (default: bwa)"),
+                .help(format!(
+                    "Aligner for post-assembly mismatch correction (default: {})",
+                    PolishingAligner::default().as_str(),
+                )),
+        )
+        .arg(
+            Arg::new("graph-aligner")
+                .long("graph-aligner")
+                .value_parser(["minibwa", "bwa"])
+                .help(format!(
+                    "Aligner for BWA-based graph mapping (default: {})",
+                    GraphAligner::default().as_str(),
+                )),
         );
 
     let cmd = toggle(
@@ -1021,6 +1034,12 @@ fn assembly_options(matches: &ArgMatches) -> ParseResult<AssemblyOptions> {
     .max_by_key(|&(index, _)| index)
     .map(|(_, strand)| strand);
     Ok(AssemblyOptions {
+        graph_aligner: last::<String>(matches, "graph-aligner")
+            .map(|name| {
+                name.parse::<GraphAligner>()
+                    .map_err(|failure| error(failure.to_string()))
+            })
+            .transpose()?,
         disable_rr: bool_override(matches, "disable-rr"),
         coverage_cutoff: cutoff(matches, "cov-cutoff")?,
         hidden_coverage_cutoff: last::<String>(matches, "hidden-cov-cutoff")

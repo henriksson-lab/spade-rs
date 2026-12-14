@@ -60,6 +60,10 @@ pub trait ConstructionContext: ReadConversionContext {
     fn graph_pack(&self) -> &GraphPack;
     fn graph_pack_mut(&mut self) -> &mut GraphPack;
 
+    fn take_additional_contigs(&mut self) -> Option<BinarySingleStreams> {
+        None
+    }
+
     fn print_detail(
         &mut self,
         _: crate::common::assembly_graph::stats::picture_dump::InfoPrinterPos,
@@ -172,12 +176,15 @@ impl ConstructionStorage {
         let pack = context.graph_pack();
         let workdir = make_temp_dir(pack.workdir(), "construction")?;
         let k = pack.k() as usize;
+        let additional = context.take_additional_contigs();
         let launch = context.launch_info_mut();
         let dataset = &mut launch.dataset;
         let mut trusted = add_trusted_contigs(&dataset.reads)?;
         if launch.use_additional_contigs {
-            let streams =
-                additional_contig_streams(&launch.additional_contigs, launch.max_threads)?;
+            let streams = match additional {
+                Some(streams) => streams,
+                None => additional_contig_streams(&launch.additional_contigs, launch.max_threads)?,
+            };
             trusted = merge_read_streams(trusted, streams);
         }
 

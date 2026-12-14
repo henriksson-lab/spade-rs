@@ -10,7 +10,10 @@ use std::{
 
 use crate::{
     common::{
-        configs::{config_common::InfoTree, launch_info::LaunchInfo},
+        configs::{
+            config_common::InfoTree,
+            launch_info::{Dataset, LaunchInfo},
+        },
         pipeline::assembly_context::AssemblyContext,
         stages::{construction::ConstructionConfig, ss_edge_split::SsEdgeSplit},
         utils::logger::logger_impl::Properties,
@@ -26,6 +29,22 @@ pub struct IterationConfig {
 
 impl IterationConfig {
     pub fn load(config_files: &[PathBuf]) -> io::Result<Self> {
+        Self::load_with(config_files, LaunchInfo::load_launch_info)
+    }
+
+    pub(crate) fn load_with_dataset(
+        config_files: &[PathBuf],
+        dataset: Dataset,
+    ) -> io::Result<Self> {
+        Self::load_with(config_files, |base| {
+            LaunchInfo::load_with_dataset(base, |_, _| Ok(dataset))
+        })
+    }
+
+    fn load_with(
+        config_files: &[PathBuf],
+        load_launch: impl FnOnce(&InfoTree) -> io::Result<LaunchInfo>,
+    ) -> io::Result<Self> {
         let (first, rest) = config_files.split_first().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -33,7 +52,7 @@ impl IterationConfig {
             )
         })?;
         let base = InfoTree::from_path(first)?;
-        let mut launch = LaunchInfo::load_launch_info(&base)?;
+        let mut launch = load_launch(&base)?;
         let overlays = rest
             .iter()
             .map(InfoTree::from_path)

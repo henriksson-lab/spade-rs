@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::common::io::append_suffix;
@@ -17,6 +18,26 @@ use super::read_stream::{ReadStreamSource, ReadStreamStat};
 use super::single_read::SingleReadSeq;
 
 const STAT_HEADER_LEN: u64 = (2 * size_of::<usize>() + size_of::<u64>()) as u64;
+
+pub(crate) fn portion_read_range(
+    read_count: usize,
+    portion_count: usize,
+    portion_num: usize,
+) -> Range<usize> {
+    let chunks = read_count.div_ceil(BinaryWriter::CHUNK);
+    // Larger portions precede smaller portions in the original chunk layout.
+    let small_portion_size = chunks / portion_count;
+    let big_portion_count = chunks % portion_count;
+    let start_chunk = portion_num * small_portion_size + portion_num.min(big_portion_count);
+    let end_chunk = start_chunk + small_portion_size + usize::from(portion_num < big_portion_count);
+    let start = start_chunk
+        .saturating_mul(BinaryWriter::CHUNK)
+        .min(read_count);
+    let end = end_chunk
+        .saturating_mul(BinaryWriter::CHUNK)
+        .min(read_count);
+    start..end
+}
 
 struct BinaryFileStream {
     stream: Option<BufReader<File>>,
@@ -62,18 +83,10 @@ impl BinaryFileStream {
                 "binary reads offset count disagrees with statistics",
             ));
         }
-        let chunk_count = expected_chunks;
-
-        // Larger portions precede smaller portions in the original chunk layout.
-        let small_portion_size = chunk_count / portion_count;
-        let big_portion_size = small_portion_size + 1;
-        let big_portion_count = chunk_count % portion_count;
-        let big_portion_before = portion_num.min(big_portion_count);
-        let chunk_num = big_portion_before * (big_portion_size - small_portion_size)
-            + portion_num * small_portion_size;
-
-        let (offset, count) = if chunk_num < chunk_count {
+        let reads = portion_read_range(stat.read_count, portion_count, portion_num);
+        let offset = if !reads.is_empty() {
             let mut offsets = offset_file;
+            let chunk_num = reads.start / BinaryWriter::CHUNK;
             offsets.seek(SeekFrom::Start(chunk_num as u64 * offset_width))?;
             let offset = usize::read_raw(&mut offsets)? as u64;
             if offset < STAT_HEADER_LEN {
@@ -82,24 +95,16 @@ impl BinaryFileStream {
                     "binary reads chunk starts inside the statistics header",
                 ));
             }
-            let portion_size = if portion_num < big_portion_count {
-                big_portion_size
-            } else {
-                small_portion_size
-            };
-            let start_num = chunk_num * BinaryWriter::CHUNK;
-            let count =
-                (stat.read_count - start_num).min(portion_size.saturating_mul(BinaryWriter::CHUNK));
-            (offset, count)
+            offset
         } else {
-            (STAT_HEADER_LEN, 0)
+            STAT_HEADER_LEN
         };
 
         // As in the original streams, reset opens the selected portion on demand.
         Ok(Self {
             stream: None,
             offset,
-            count,
+            count: reads.len(),
             current: 0,
             filename,
         })

@@ -401,6 +401,14 @@ impl<'g, 'n> ContigWriter<'g, 'n> {
         paths: &PathContainer,
         writers: &mut [&mut PathsWriterT<'_>],
     ) -> io::Result<()> {
+        let storage = self.collect_paths(paths);
+        for writer in writers {
+            writer(&storage)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn collect_paths<'p>(&mut self, paths: &'p PathContainer) -> ScaffoldStorage<'p> {
         let maker = ScaffoldSequenceMaker::new(self.graph);
         let mut storage = ScaffoldStorage::new();
         for (path, _) in paths {
@@ -426,10 +434,7 @@ impl<'g, 'n> ContigWriter<'g, 'n> {
                 .name_generator
                 .make_contig_name(self.graph, i + 1, scaffold);
         }
-        for writer in writers {
-            writer(&storage)?;
-        }
-        Ok(())
+        storage
     }
 
     pub fn output_paths_with_writer(

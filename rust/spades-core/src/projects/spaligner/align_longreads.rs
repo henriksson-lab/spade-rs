@@ -13,7 +13,7 @@ use std::{
 use serde::Deserialize;
 
 use crate::common::alignment::{
-    bwa_index::AlignmentMode,
+    bwa_index::{AlignmentMode, GraphAligner},
     pacbio::{
         g_aligner::{GAligner, OneReadMapping},
         gap_dijkstra::{DijkstraParams, EndsClosingConfig, GapClosingConfig},
@@ -40,13 +40,14 @@ use crate::common::io::{
 
 use super::mapping_printer::MappingPrinterHub;
 
-pub const USAGE: &str = "spaligner <config.yaml> -d, --datatype <nanopore|pacbio> -s, --sequences <reads> -g, --graph <graph> -k, --kmer <k> [-t, --threads <threads>] [-o, --outdir <directory>]";
+pub const USAGE: &str = "spaligner <config.yaml> -d, --datatype <nanopore|pacbio> -s, --sequences <reads> -g, --graph <graph> -k, --kmer <k> [-t, --threads <threads>] [-o, --outdir <directory>] [--graph-aligner <minibwa|bwa>]";
 
 pub struct Arguments {
     pub config_path: PathBuf,
     pub data_type: AlignmentMode,
     pub sequences: PathBuf,
     pub graph: PathBuf,
+    pub graph_aligner: GraphAligner,
     pub kmer: u32,
     pub threads: usize,
     pub output_dir: PathBuf,
@@ -176,8 +177,26 @@ impl<'a, 'n> LongReadsAligner<'a, 'n> {
         output_dir: &Path,
         threads: usize,
     ) -> io::Result<Self> {
+        Self::with_aligner(
+            graph,
+            edge_namer,
+            config,
+            output_dir,
+            threads,
+            GraphAligner::default(),
+        )
+    }
+
+    fn with_aligner(
+        graph: &'a Graph,
+        edge_namer: &'a CanonicalEdgeHelper<'a, 'n>,
+        config: &GAlignerConfig,
+        output_dir: &Path,
+        threads: usize,
+        graph_aligner: GraphAligner,
+    ) -> io::Result<Self> {
         Ok(Self {
-            galigner: GAligner::with_config(graph, config)?,
+            galigner: GAligner::with_config_and_aligner(graph, config, graph_aligner)?,
             threads: threads.max(1),
             mapping_printer_hub: MappingPrinterHub::new(
                 graph,
@@ -289,14 +308,21 @@ pub fn load_graph(
 }
 
 pub fn launch(config: &GAlignerConfig, args: &Arguments) -> io::Result<()> {
+    args.graph_aligner.ensure_available()?;
     let mut graph = Graph::new(args.kmer);
     let mut id_mapper = IdMapper::default();
     load_graph(&args.graph, &mut graph, &mut id_mapper)?;
     let edge_namer = CanonicalEdgeHelper::new(&graph, map_naming_f(&id_mapper, None));
     eprintln!("Loaded graph with {} vertices", graph.size());
 
-    let aligner =
-        LongReadsAligner::new(&graph, &edge_namer, config, &args.output_dir, args.threads)?;
+    let aligner = LongReadsAligner::with_aligner(
+        &graph,
+        &edge_namer,
+        config,
+        &args.output_dir,
+        args.threads,
+        args.graph_aligner,
+    )?;
     eprintln!("Process reads from {}", args.sequences.display());
     aligner.run_aligner(&args.sequences)?;
     eprintln!(
@@ -311,6 +337,7 @@ pub fn process_cmdline(mut args: impl Iterator<Item = OsString>) -> io::Result<O
     let mut data_type = None;
     let mut sequences = None;
     let mut graph = None;
+    let mut graph_aligner = GraphAligner::default();
     let mut kmer = None;
     let mut threads = 8;
     let mut output_dir = PathBuf::from("./spaligner_result");
@@ -335,6 +362,12 @@ pub fn process_cmdline(mut args: impl Iterator<Item = OsString>) -> io::Result<O
             }
             Some("-s" | "--sequences") => sequences = Some(PathBuf::from(value()?)),
             Some("-g" | "--graph") => graph = Some(PathBuf::from(value()?)),
+            Some("--graph-aligner") => {
+                graph_aligner = value()?
+                    .to_str()
+                    .ok_or_else(|| invalid_option("graph aligner must be UTF-8"))?
+                    .parse()?;
+            }
             Some("-k" | "--kmer") => {
                 kmer = Some(
                     value()?
@@ -366,6 +399,7 @@ pub fn process_cmdline(mut args: impl Iterator<Item = OsString>) -> io::Result<O
         data_type: data_type.ok_or_else(|| invalid_option("missing datatype"))?,
         sequences: sequences.ok_or_else(|| invalid_option("missing --sequences"))?,
         graph: graph.ok_or_else(|| invalid_option("missing --graph"))?,
+        graph_aligner,
         kmer: kmer.ok_or_else(|| invalid_option("missing --kmer"))?,
         threads,
         output_dir,

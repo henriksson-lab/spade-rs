@@ -483,6 +483,24 @@ pub(crate) fn build_assembly_stages_with(
     overlays: &[InfoTree],
     factory: &impl AssemblyStageFactory,
 ) -> io::Result<StageManager<AssemblyContext>> {
+    build_stages(context, base, overlays, factory, true)
+}
+
+pub(crate) fn build_library_assembly_stages(
+    context: &AssemblyContext,
+    base: &InfoTree,
+    overlays: &[InfoTree],
+) -> io::Result<StageManager<AssemblyContext>> {
+    build_stages(context, base, overlays, &SerialStages, false)
+}
+
+fn build_stages(
+    context: &AssemblyContext,
+    base: &InfoTree,
+    overlays: &[InfoTree],
+    factory: &impl AssemblyStageFactory,
+    write_output_files: bool,
+) -> io::Result<StageManager<AssemblyContext>> {
     let launch = &context.launch;
     let libraries = launch.dataset.reads.libraries();
     let has_graph_input = libraries.iter().any(|lib| lib.is_assembly_graph());
@@ -505,17 +523,19 @@ pub(crate) fn build_assembly_stages_with(
     let version = PACKAGE_VERSION.trim();
     if !has_graph_input {
         add_graph_simplification_stages_with(&mut stages, context, base, overlays, factory)?;
-        let outputs = if launch.main_iteration {
-            get_before_rr_output()
-        } else {
-            get_non_final_stage_output()
-        };
-        stages.add(ContigOutput::new(
-            outputs,
-            output_config.clone(),
-            "SPAdes",
-            version,
-        ));
+        if write_output_files {
+            let outputs = if launch.main_iteration {
+                get_before_rr_output()
+            } else {
+                get_non_final_stage_output()
+            };
+            stages.add(ContigOutput::new(
+                outputs,
+                output_config.clone(),
+                "SPAdes",
+                version,
+            ));
+        }
     }
     if launch.main_iteration {
         let plasmid = if matches!(
@@ -553,7 +573,7 @@ pub(crate) fn build_assembly_stages_with(
                 &output_config,
                 &plasmid_state,
             )?;
-        } else {
+        } else if write_output_files {
             stages.add(ContigOutput::new(
                 get_final_stage_output(&output_config),
                 output_config,

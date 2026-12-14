@@ -6,7 +6,10 @@ use crate::common::{
         config_common::InfoTree,
         launch_info::{Dataset, LaunchInfo},
     },
-    io::binary::{graph_pack::FullPackIo, io_base::IoBase},
+    io::{
+        binary::{graph_pack::FullPackIo, io_base::IoBase},
+        reads::io_helper::BinarySingleStreams,
+    },
     stages::{
         construction::{ConstructionConfig, ConstructionContext, construction},
         read_conversion::{ReadConversion, ReadConversionContext},
@@ -23,6 +26,7 @@ use super::{
 pub struct AssemblyContext {
     pub launch: LaunchInfo,
     pub pack: GraphPack,
+    pub(crate) additional_contigs: Option<BinarySingleStreams>,
     detail_info_printer: DetailInfoPrinter,
 }
 
@@ -39,6 +43,7 @@ impl AssemblyContext {
         Self {
             launch,
             pack,
+            additional_contigs: None,
             detail_info_printer: DetailInfoPrinter::default(),
         }
     }
@@ -147,6 +152,10 @@ impl ConstructionContext for AssemblyContext {
 
     fn graph_pack_mut(&mut self) -> &mut GraphPack {
         &mut self.pack
+    }
+
+    fn take_additional_contigs(&mut self) -> Option<BinarySingleStreams> {
+        self.additional_contigs.take()
     }
 
     fn print_detail(&mut self, position: InfoPrinterPos) -> io::Result<()> {

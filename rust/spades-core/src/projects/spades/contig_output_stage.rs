@@ -35,7 +35,7 @@ use crate::common::configs::{
 use crate::common::io::{
     append_suffix,
     dataset_support::read_converter::ReadConverter,
-    reads::header_naming::add_component_id,
+    reads::header_naming::{DEFAULT_CONTIG_PREFIX, add_component_id, make_contig_id_with_coverage},
     utils::edge_namer::{EdgeNamingF, basic_naming_f, id_naming_f},
 };
 use crate::common::math::xmath;
@@ -257,22 +257,13 @@ impl ContigOutput {
             let _scope = scope("ContigOutput::ContigPaths", "");
             let naming = make_contig_name_generator(launch.mode, components);
             let mut writer = ContigWriter::with_name_generator(graph, naming);
-            let should_break = self.config.scaffolder_enabled
-                && self.config.use_scaffolder
-                && (final_contigs.is_some() || plasmid_contigs.is_some());
-            let min_overlap = match self.config.broken_scaffolds {
-                OutputBrokenScaffolds::None => None,
-                OutputBrokenScaffolds::BreakAll => Some(pack.k() as i32),
-                OutputBrokenScaffolds::BreakGaps => Some(0),
-            };
-            if let Some(min_overlap) = min_overlap.filter(|_| should_break) {
+            if let Some(min_overlap) = self
+                .config
+                .break_overlap(pack.k())
+                .filter(|_| final_contigs.is_some() || plasmid_contigs.is_some())
+            {
                 let _scope = scope("ContigOutput::BrokenScaffolds", "");
-                let mut broken = PathContainer::new();
-                ScaffoldBreaker::new(min_overlap).break_paths(graph, paths, &mut broken);
-                let coverage = GraphCoverageMap::from_paths(&broken, true);
-                deduplicate(graph, &mut broken, &coverage, 0, 0, false);
-                broken.filter_empty_paths();
-                broken.sort_by_length(true);
+                let broken = break_scaffold_paths(graph, paths, min_overlap);
 
                 if let Some(name) = final_contigs {
                     let _scope = scope("ContigOutput::FinalContigs", "");
@@ -327,6 +318,79 @@ impl ContigOutput {
         }
         Ok(())
     }
+}
+
+impl ContigOutputConfig {
+    fn break_overlap(&self, k: u32) -> Option<i32> {
+        if !(self.scaffolder_enabled && self.use_scaffolder) {
+            return None;
+        }
+        match self.broken_scaffolds {
+            OutputBrokenScaffolds::None => None,
+            OutputBrokenScaffolds::BreakAll => Some(k as i32),
+            OutputBrokenScaffolds::BreakGaps => Some(0),
+        }
+    }
+}
+
+fn break_scaffold_paths(graph: &Graph, paths: &PathContainer, min_overlap: i32) -> PathContainer {
+    let mut broken = PathContainer::new();
+    ScaffoldBreaker::new(min_overlap).break_paths(graph, paths, &mut broken);
+    let coverage = GraphCoverageMap::from_paths(&broken, true);
+    deduplicate(graph, &mut broken, &coverage, 0, 0, false);
+    broken.filter_empty_paths();
+    broken.sort_by_length(true);
+    broken
+}
+
+/// Visit the sequence products of a short-read assembly in their FASTA order.
+pub(crate) fn visit_sequence_products(
+    launch: &LaunchInfo,
+    pack: &GraphPack,
+    config: &ContigOutputConfig,
+    contigs: bool,
+    scaffolds: bool,
+    mut emit: impl FnMut(Kind, String, Vec<u8>, f64) -> io::Result<()>,
+) -> io::Result<()> {
+    let graph = &pack.graph;
+    let paths = &pack.exspander_paths;
+    if paths.is_empty() {
+        if contigs {
+            for (i, edge) in graph.canonical_edges().enumerate() {
+                let sequence = graph.edge_nucls(edge).str().into_bytes();
+                let coverage = graph.coverage(edge);
+                let name = make_contig_id_with_coverage(
+                    i + 1,
+                    sequence.len(),
+                    coverage,
+                    DEFAULT_CONTIG_PREFIX,
+                );
+                emit(Kind::FinalContigs, name, sequence, coverage)?;
+            }
+        }
+        return Ok(());
+    }
+    let naming = make_contig_name_generator(launch.mode, &pack.connected_component_counter);
+    let mut writer = ContigWriter::with_name_generator(graph, naming);
+    if let Some(overlap) = config.break_overlap(pack.k()).filter(|_| contigs) {
+        let broken = break_scaffold_paths(graph, paths, overlap);
+        for scaffold in writer.collect_paths(&broken) {
+            let coverage = scaffold.coverage(graph);
+            emit(
+                Kind::FinalContigs,
+                scaffold.name,
+                scaffold.sequence,
+                coverage,
+            )?;
+        }
+    }
+    if scaffolds {
+        for scaffold in writer.collect_paths(paths) {
+            let coverage = scaffold.coverage(graph);
+            emit(Kind::Scaffolds, scaffold.name, scaffold.sequence, coverage)?;
+        }
+    }
+    Ok(())
 }
 
 impl<C: ConstructionContext> AssemblyStage<C> for ContigOutput {

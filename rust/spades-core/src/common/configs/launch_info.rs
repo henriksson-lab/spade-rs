@@ -9,6 +9,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::config_common::InfoTree;
+use crate::common::alignment::bwa_index::GraphAligner;
 use crate::common::io::reads::{
     file_read_flags::FileReadFlags, file_reader::FileReadStream, read_stream::ReadStream,
     single_read::SingleRead,
@@ -168,6 +169,7 @@ pub struct LaunchInfo {
     pub mode: PipelineType,
     pub developer_mode: bool,
     pub stage_diagnostics: bool,
+    pub graph_aligner: GraphAligner,
     pub output_pictures: bool,
     pub output_nonfinal_contigs: bool,
     pub compute_paths_number: bool,
@@ -189,8 +191,29 @@ pub struct LaunchInfo {
 }
 
 impl LaunchInfo {
+    /// Read the graph backend from the last setting, allowing generated INFO to
+    /// override a value supplied by an included template.
+    pub fn configured_graph_aligner(base: &InfoTree) -> io::Result<Option<GraphAligner>> {
+        base.children()
+            .iter()
+            .rfind(|(key, _)| key == "graph_aligner")
+            .map(|(_, setting)| setting.data().parse())
+            .transpose()
+    }
+
     pub fn load_launch_info(base: &InfoTree) -> io::Result<Self> {
+        Self::load_with_dataset(base, |dataset_file, input_dir| {
+            Dataset::load(&InfoTree::from_path(dataset_file)?, input_dir)
+        })
+    }
+
+    pub(crate) fn load_with_dataset(
+        base: &InfoTree,
+        load_dataset: impl FnOnce(&Path, &Path) -> io::Result<Dataset>,
+    ) -> io::Result<Self> {
         let k = base.get("K")?;
+        let graph_aligner = Self::configured_graph_aligner(base)?.unwrap_or_default();
+        graph_aligner.ensure_available()?;
         let dataset_file = base.get::<PathBuf>("dataset")?;
         let input_dir = dataset_file
             .parent()
@@ -219,7 +242,7 @@ impl LaunchInfo {
             "last" => Checkpoints::Last,
             id => Checkpoints::Stage(id.to_owned()),
         };
-        let mut dataset = Dataset::load(&InfoTree::from_path(&dataset_file)?, &input_dir)?;
+        let mut dataset = load_dataset(&dataset_file, &input_dir)?;
         init_libs(&mut dataset.reads, max_threads, &temp_bin_reads_path)?;
         Ok(Self {
             k,
@@ -235,6 +258,7 @@ impl LaunchInfo {
             mode: Self::load_mode(base)?.unwrap_or_default(),
             developer_mode,
             stage_diagnostics: base.get_optional("stage_diagnostics")?.unwrap_or(false),
+            graph_aligner,
             output_pictures: developer_mode && base.get("output_pictures")?,
             output_nonfinal_contigs: developer_mode && base.get("output_nonfinal_contigs")?,
             compute_paths_number: developer_mode && base.get("compute_paths_number")?,

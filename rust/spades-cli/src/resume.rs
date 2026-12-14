@@ -12,6 +12,7 @@ use std::{
 
 use spades_core::{
     common::{
+        configs::{config_common::InfoTree, launch_info::LaunchInfo},
         library::library_fwd::{LibraryOrientation, LibraryType},
         pipeline::stage::Checkpoints,
     },
@@ -46,12 +47,13 @@ pub fn resolve_from_with_status(
     args: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> ParseResult<ResolvedInvocation> {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let request = parse_from_with_status(args.iter().cloned())?;
+    let mut request = parse_from_with_status(args.iter().cloned())?;
     let program = args
         .first()
         .and_then(|program| program.to_str())
         .unwrap_or("spades");
     if request.resume == ResumeMode::Fresh {
+        pin_graph_aligner(&mut request)?;
         let normalized_argv = normalized_argv(program, &request)?;
         return Ok(ResolvedInvocation {
             options: request,
@@ -101,6 +103,23 @@ pub fn resolve_from_with_status(
         normalized_argv,
         original_k_mers,
     })
+}
+
+fn pin_graph_aligner(options: &mut WorkflowOptions) -> ParseResult<()> {
+    if !options.stages.assemble() || options.assembly.graph_aligner.is_some() {
+        return Ok(());
+    }
+
+    let configured = if let Some(directory) = &options.execution.configs_dir {
+        let filename = directory.join("debruijn/config.info");
+        InfoTree::from_path(&filename)
+            .and_then(|base| LaunchInfo::configured_graph_aligner(&base))
+            .map_err(|failure| error(format!("{}: {failure}", filename.display())))?
+    } else {
+        None
+    };
+    options.assembly.graph_aligner = Some(configured.unwrap_or_default());
+    Ok(())
 }
 
 fn read_prior_command(params: &Path) -> ParseResult<Vec<OsString>> {
@@ -190,6 +209,7 @@ fn apply_restart_overrides(resolved: &mut WorkflowOptions, request: &WorkflowOpt
     update_options!(
         resolved.assembly,
         request.assembly,
+        graph_aligner,
         disable_rr,
         coverage_cutoff,
         hidden_coverage_cutoff,
@@ -347,6 +367,11 @@ fn normalized_argv(program: &str, options: &WorkflowOptions) -> ParseResult<Vec<
         "series-analysis",
         assembly.series_analysis.as_deref(),
     )?;
+    push_optional(
+        &mut argv,
+        "graph-aligner",
+        assembly.graph_aligner.map(|aligner| aligner.as_str()),
+    );
 
     let execution = &options.execution;
     push_optional(&mut argv, "threads", execution.threads);

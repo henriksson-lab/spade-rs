@@ -8,7 +8,7 @@ use super::gap_filler::{GAlignerConfig, GapFiller, GraphPosition, MappingPoint, 
 pub use super::pac_index::ColoredRange;
 use super::pac_index::PacBioMappingIndex;
 use super::pacbio_read_structures::QualityRange;
-use crate::common::alignment::bwa_index::AlignmentMode;
+use crate::common::alignment::bwa_index::{AlignmentMode, GraphAligner};
 use crate::common::alignment::gap_info::{GapDescription, create_gap_info_try_fix_overlap};
 use crate::common::assembly_graph::core::graph::{EdgeId, Graph};
 use crate::common::assembly_graph::graph_support::basic_vertex_conditions::{
@@ -67,16 +67,39 @@ impl<'a> GAligner<'a> {
         pb_config: PacbioProcessor,
         mode: AlignmentMode,
     ) -> io::Result<Self> {
-        Self::with_config(
+        Self::with_aligner(graph, pb_config, mode, GraphAligner::default())
+    }
+
+    pub fn with_aligner(
+        graph: &'a Graph,
+        pb_config: PacbioProcessor,
+        mode: AlignmentMode,
+        graph_aligner: GraphAligner,
+    ) -> io::Result<Self> {
+        Self::with_config_and_aligner(
             graph,
             &GAlignerConfig::new(pb_config, mode, Default::default(), Default::default()),
+            graph_aligner,
         )
     }
 
     pub fn with_config(graph: &'a Graph, config: &GAlignerConfig) -> io::Result<Self> {
+        Self::with_config_and_aligner(graph, config, GraphAligner::default())
+    }
+
+    pub fn with_config_and_aligner(
+        graph: &'a Graph,
+        config: &GAlignerConfig,
+        graph_aligner: GraphAligner,
+    ) -> io::Result<Self> {
         let view = graph.view();
         Ok(Self {
-            pac_index: PacBioMappingIndex::new(view.core(), config.pb, config.data_type)?,
+            pac_index: PacBioMappingIndex::with_aligner(
+                view.core(),
+                config.pb,
+                config.data_type,
+                graph_aligner,
+            )?,
             graph: view.core(),
             pb_config: config.pb,
             restore_ends: config.restore_ends,

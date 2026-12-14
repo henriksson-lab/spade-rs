@@ -9,7 +9,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pacbio_read_structures::{InvalidColors, MappingInstance, QualityRange};
-use crate::common::alignment::bwa_index::{AlignmentMode, RetainAlignments};
+use crate::common::alignment::bwa_index::{AlignmentMode, GraphAligner, RetainAlignments};
 use crate::common::alignment::bwa_sequence_mapper::BwaReadMapper;
 use crate::common::alignment::sequence_mapper_fwd::SequenceMapper;
 use crate::common::assembly_graph::core::graph::{EdgeId, VertexId};
@@ -44,12 +44,26 @@ impl<'a> PacBioMappingIndex<'a> {
         pb_config: PacbioProcessor,
         mode: AlignmentMode,
     ) -> io::Result<Self> {
+        Self::with_aligner(graph, pb_config, mode, GraphAligner::default())
+    }
+
+    pub fn with_aligner(
+        graph: &'a PositionGraph,
+        pb_config: PacbioProcessor,
+        mode: AlignmentMode,
+        graph_aligner: GraphAligner,
+    ) -> io::Result<Self> {
         Ok(Self {
             graph,
             distance_cache: RwLock::new(BTreeMap::new()),
             rna_filtering_count: AtomicUsize::new(0),
             pb_config,
-            bwa_mapper: BwaReadMapper::new(graph, mode, RetainAlignments::Default)?,
+            bwa_mapper: BwaReadMapper::with_aligner(
+                graph,
+                mode,
+                RetainAlignments::Default,
+                graph_aligner,
+            )?,
         })
     }
 

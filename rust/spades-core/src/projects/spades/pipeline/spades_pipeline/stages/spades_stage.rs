@@ -24,7 +24,7 @@ use crate::projects::spades::pipeline::spades_pipeline::{
     support::open_input,
 };
 
-const READS_TO_SAMPLE: usize = 10_000;
+pub(crate) const READS_TO_SAMPLE: usize = 10_000;
 const READ_LENGTH_DIFFERENCE: f64 = 25.0;
 
 fn invalid_reads(path: &Path, problem: &str) -> io::Error {
@@ -280,7 +280,7 @@ fn generate_k_with_log(
     libraries: &[InputLibrary],
     log: &mut dyn Write,
 ) -> io::Result<Vec<u8>> {
-    let mut values = match (&options.k_mers, options.mode) {
+    let values = match (&options.k_mers, options.mode) {
         (KmerIterations::Explicit(values), _) => values.clone(),
         (_, WorkflowMode::CoronaSewage) => vec![55],
         (_, WorkflowMode::Rna) => generate_k_for_rna(options, libraries, log)?,
@@ -289,6 +289,31 @@ fn generate_k_with_log(
         }
         _ => K_MERS_SHORT.to_vec(),
     };
+    finalize_k_values(
+        options,
+        values,
+        || get_primary_max_reads_length(libraries),
+        log,
+    )
+}
+
+pub(crate) fn generate_k_with_read_length(
+    options: &WorkflowOptions,
+    max_read_length: usize,
+) -> io::Result<Vec<u8>> {
+    let values = match &options.k_mers {
+        KmerIterations::Explicit(values) => values.clone(),
+        _ => K_MERS_SHORT.to_vec(),
+    };
+    finalize_k_values(options, values, || Ok(max_read_length), &mut io::sink())
+}
+
+fn finalize_k_values(
+    options: &WorkflowOptions,
+    mut values: Vec<u8>,
+    max_read_length: impl FnOnce() -> io::Result<usize>,
+    log: &mut dyn Write,
+) -> io::Result<Vec<u8>> {
     if values.is_empty()
         || values
             .iter()
@@ -306,7 +331,7 @@ fn generate_k_with_log(
         && !mode.is_rna_viral()
         && !options.correction.ion_torrent
     {
-        let read_length = get_primary_max_reads_length(libraries)?;
+        let read_length = max_read_length()?;
         writeln!(log, "Reads length: {read_length}")?;
         if options.auto_k_allowed() {
             values = if mode.is_plasmid() {

@@ -40,9 +40,43 @@ spades --rna -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o transcriptome
 
 Use `--careful` to enable polishing. Select `--polishing-aligner bwa-mem2` with `modern-aligners`, or `--polishing-aligner bwa` with `legacy-bwa`. Alignment and polishing results can differ between backends. [minibwa-rs](https://github.com/henriksson-lab/minibwa-rs) · [bwa-mem2-pure-rs](https://github.com/henriksson-lab/bwa-mem2-pure-rs)
 
+### Choosing an aligner
+
+`--graph-aligner` selects the backend for BWA-based read-to-graph mapping. `--polishing-aligner` selects the backend for `--careful`. The two options are independent. A standard build uses minibwa for both. A build with `legacy-bwa` defaults to pinned BWA for both and can also select minibwa.
+
+```sh
+spades --graph-aligner minibwa --careful --polishing-aligner minibwa -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o assembly
+spades --graph-aligner bwa --careful --polishing-aligner bwa -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o legacy-assembly
+```
+
+Use the pinned BWA choices for comparisons that require reproducing upstream mapping and polishing. For a new analysis, the minibwa combination is the default starting point. Record both choices with the SPAdes revision. [Backend comparisons](PORTING_STATUS.md#real-data-backend-comparison)
+
 Run `spades --help` for assembly options and standalone tools such as `spades hammer`, `spades kmercount`, and `spades minibwa`. Former tool names work as subcommand aliases where the spelling changed. Assembly outputs include contig and scaffold FASTAs and assembly graphs. Consult the [upstream output documentation](https://ablab.github.io/spades/output.html) for the files from each mode.
 
 ## Library API
+
+Assemble reads from paired FASTQ files and consume the resulting contigs directly.
+
+```rust
+use spades_core::assembly::{
+    AssemblyError, AssemblyOptions, Library, Orientation, ReadDataset, assemble,
+};
+
+fn main() -> Result<(), AssemblyError> {
+    let reads = ReadDataset::new().with_library(Library::paired_fastq(
+        Orientation::Fr, "reads_1.fastq.gz", "reads_2.fastq.gz",
+    ));
+    let result = assemble(&AssemblyOptions::isolate().with_threads(8), reads)?;
+    for contig in result.contigs() {
+        println!("{}: {} bases", contig.name(), contig.sequence().len());
+    }
+    Ok(())
+}
+```
+
+The [library API guide](LIBRARY_API.md) includes metaSPAdes, vectors and custom read batches, and a sink for receiving records as they are written.
+
+### Reuse a polishing reference
 
 A loaded `PolishingIndex` can align several samples against one reference. Each mapping call takes a thread budget.
 
@@ -62,7 +96,7 @@ fn map_samples() -> io::Result<()> {
 }
 ```
 
-See the [library API guide](LIBRARY_API.md) for paired and interlaced mapping and the proposed assembly interface for custom read sources and in-memory results. The [porting plan](PORTING_PLAN.md) documents the typed workflow entry point.
+See the [library API guide](LIBRARY_API.md#reuse-a-reference-index) for paired and interlaced mapping. The [porting plan](PORTING_PLAN.md#calling-assembly-from-rust) documents the full typed workflow.
 
 ## Architecture
 

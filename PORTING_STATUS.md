@@ -851,3 +851,78 @@ The compatibility build also matched the previous legacy paired-link table
 on the real fixture and all nine hybrid artifacts at both thread counts.
 The default launcher passed compile checks for macOS ARM64 and Windows GNU
 x86-64.
+
+## Real-data backend comparison
+
+The comparisons use launcher revision `6f36c4d` for both backends and
+the same read prefixes, options, and CPU affinity within each dataset and
+thread count. Wall time and peak RSS are single runs on a shared host.
+Use `--graph-aligner` and `--polishing-aligner` to choose independently.
+The legacy backend requires `legacy-bwa`.
+
+- **E. coli careful assembly** used 200,000 original-quality ERR022075
+  pairs with K21 and K33. At both thread counts the topology, paths, and
+  pre-polish FASTAs matched exactly. Polished output kept 1,637 contigs
+  and 1,274 scaffolds for both backends. Minibwa changed 106 contig
+  sequences and 173 scaffold sequences relative to legacy BWA. Contig
+  and scaffold N50 were unchanged at 13,043 and 24,356 bases. The
+  polished scaffolds had 350 gap runs with minibwa and 354 with BWA,
+  down from 363 before polishing.
+- **BMock12 metaSPAdes** used 200,000 original-quality SRR8073716 pairs
+  and K21 and K33. Both builds matched all 17 checked pinned assembly
+  artifacts at one and eight threads. This workload used the same short-read
+  graph mapping path in both builds.
+- **Positive hybrid assembly** recovered the historical 1,165 short
+  read pairs with a controlled gap and nine HiFi reads from public
+  SRR10971019. At both thread counts, minibwa retained seven of legacy
+  BWA’s eight gap candidates and produced the same 1,000-base contig.
+  All eight checked final assembly, graph, and path artifacts matched.
+  A second comparison with 1,167 short-read pairs and 20 unmodified HiFi
+  reads recovered the same closure and matched the eight final
+  artifacts. Minibwa retained 16 of the 20 legacy candidates in that
+  comparison. [PacBio experiment](https://www.ncbi.nlm.nih.gov/sra/SRX7636524)
+
+| Fixture | Threads | Legacy BWA wall / peak RSS | Minibwa wall / peak RSS |
+| --- | ---: | ---: | ---: |
+| E. coli careful | 1 | 410.91 s / 556 MiB | 354.88 s / 597 MiB |
+| E. coli careful | 8 | 103.68 s / 877 MiB | 90.24 s / 837 MiB |
+| BMock12 metaSPAdes | 1 | 407.12 s / 963 MiB | 433.09 s / 964 MiB |
+| BMock12 metaSPAdes | 8 | 89.33 s / 1,267 MiB | 94.25 s / 1,455 MiB |
+| Positive hybrid, 20 HiFi reads | 1 | 2.01 s / 47 MiB | 2.03 s / 48 MiB |
+| Positive hybrid, 20 HiFi reads | 8 | 2.22 s / 161 MiB | 2.14 s / 170 MiB |
+
+For reproducing upstream mapping or exact polished sequence output, select
+legacy BWA in the applicable stage. The E. coli and hybrid comparisons show
+that minibwa can change selected alignments without changing assembly topology
+or preventing the tested hybrid gap closure. The lack of a speedup on BMock12
+and the higher peak RSS there place limits on generalizing the E. coli timing.
+
+The real-data CI comparison checks an additional two-thread assembly-only
+careful run. Its two graphs and both pre-polish FASTAs matched byte for byte
+in the local run. Both backends completed polishing with 981 contigs and 669
+scaffolds. The separate legacy parity checks matched all eight pinned yeast
+RNA artifacts and nine pinned E. coli restart artifacts.
+
+## Public short-read assembly API
+
+The isolate and metaSPAdes assembly-only API takes paired FASTQ paths or a
+one-shot batched read source. Custom reads use the existing packed binary
+streams. Simplified contigs pass from one k-mer iteration to the next in
+memory. The caller can own the final contigs and scaffolds or receive
+borrowed records on its own thread. Internal files stay in a private
+scratch directory that is cleaned up on completion and ordinary errors.
+
+Paired FASTQ and custom batches reproduced all 981 contigs and 669
+scaffolds byte for byte against the minibwa CLI on 200,000 ERR022075 pairs
+at K21 and K33. The bundled metaSPAdes case also matched the CLI. Focused
+probes verified options validation before consuming custom reads, typed
+input and output errors, scratch cleanup, and preservation of the
+host process memory and descriptor limits.
+
+| Threads | CLI wall / peak RSS | File-backed owned API wall / peak RSS |
+| --- | ---: | ---: |
+| 1 | 99.60 s / 592 MiB | 99.71 s / 587 MiB |
+| 8 | 27.30 s / 912 MiB | 26.81 s / 678 MiB |
+
+The one-thread runs were sequential on the same core. The CLI writes
+additional products. [Library usage](LIBRARY_API.md)

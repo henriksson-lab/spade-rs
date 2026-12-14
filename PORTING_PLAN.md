@@ -59,6 +59,8 @@ Use `order` to surface likely callees and recursive groups. Confirm surprising e
 
 ## Integration and validation
 
+Keep routine push and pull request CI focused on platform builds and short regression checks. Run the broader real-data matrix on demand and reuse cached read fixtures.
+
 1. **During translation.** Batch formatting and source review by assignment. Run `cargo check` at integration checkpoints, with one shared build cache and one integrator coordinating builds. Reserve release builds for runnable milestones and real-data comparisons. Keep new unit tests for specific failures uncovered on real data. Save the pinned upstream binary and exact invocation as the comparison baseline before switching executables.
 2. **First replacement.** Run the Rust `spades-core` through the Python driver, starting with local paired-end short reads and `--only-assembler`. Preserve the config-file argument list, dataset and inter-iteration files, output layout, and exit behavior. Use the bundled `--test` as an integration smoke check with the existing correction binaries, then compare upstream and Rust on real paired-end isolate data. Include a multi-k run to exercise the artifact handoff. Check restart behavior for the replacement's supported scope. Track cross-version checkpoint compatibility explicitly if either executable must consume the other's saves.
 3. **Native coverage and real-data validation.** Use the same bottom-up process for the remaining C++ targets, then validate each supported mode on representative real data. Hold inputs, settings, thread counts, and workflow phases constant. Compare output names and formats, sequence content, graph and path topology, coverage, wall time, CPU time, and peak RSS. Normalize representation differences such as equivalent graph IDs when comparing. Treat large increases or decreases in time or RSS as reasons to inspect stage coverage and outputs. Use a matched replay to investigate outliers when host load or timing boundaries could affect the result. Add small regression tests when a discovered failure benefits from a focused reproducer.
@@ -141,7 +143,9 @@ For a custom native build, set `SPADES_MIN_K` and `SPADES_MAX_K` in the Cargo bu
 
 ## Calling assembly from Rust
 
-Add `rust/spades-core` as a Cargo path dependency. Keep the pinned `spades/` tree at the workspace location above. To run one assembly iteration, pass its base INFO file first, followed by any mode overlays. The public CLI can generate these files with `--only-generate-config`.
+Add `rust/spades-core` as a Cargo path dependency. Keep the pinned `spades/` tree at the workspace location above. Use `spades_core::assembly` for isolate or metaSPAdes assembly from FASTQ or custom read batches, with owned contigs and scaffolds or a caller-provided record sink. [Assembly API examples](LIBRARY_API.md)
+
+To run one assembly iteration, pass its base INFO file first, followed by any mode overlays. The public CLI can generate these files with `--only-generate-config`.
 
 ```rust
 use std::{io, path::PathBuf};

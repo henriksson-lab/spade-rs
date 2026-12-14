@@ -423,6 +423,7 @@ pub struct CorrectionOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct AssemblyOptions {
+    pub graph_aligner: Option<crate::common::alignment::bwa_index::GraphAligner>,
     pub disable_rr: Option<bool>,
     pub coverage_cutoff: Option<CoverageCutoff>,
     pub hidden_coverage_cutoff: Option<f64>,

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use crate::common::alignment::{
-    bwa_index::{AlignmentMode, RetainAlignments},
+    bwa_index::{AlignmentMode, GraphAligner, RetainAlignments},
     bwa_sequence_mapper::BwaReadMapper,
     long_read_mapper::LongReadMapper,
     long_read_storage::PathStorage,
@@ -40,7 +40,7 @@ use crate::common::paired_info::{
     paired_info_utils::fill_paired_index,
 };
 use crate::projects::spades::{
-    hybrid_aligning::pacbio_align_library, hybrid_gap_closer::GapStorage,
+    hybrid_aligning::pacbio_align_library_with_aligner, hybrid_gap_closer::GapStorage,
 };
 
 use super::{invalid_option, option_number, option_value};
@@ -56,6 +56,8 @@ Map sequencing reads or contigs to a de Bruijn graph.
   --tmp-dir DIR      Scratch directory (default: tmp)
   --bin-load         Reuse binary reads in the scratch directory
   --hic              Aggregate paired links in Hi-C mode
+  --graph-aligner minibwa|bwa
+                     Graph aligner backend (bwa requires legacy-bwa)
   -Xillumina | -Xpacbio | -Xintractg | -Xhic
                      Alignment mode for contigs and short reads
   -Rdefault | -Rall | -Rprimary | -Rquality
@@ -73,6 +75,7 @@ pub struct Args {
     pub nthreads: usize,
     pub libindex: usize,
     pub mode: AlignmentMode,
+    pub graph_aligner: GraphAligner,
     pub retain: RetainAlignments,
     pub hic: bool,
     pub bin_load: bool,
@@ -89,6 +92,7 @@ pub fn process_cmdline(mut args: impl Iterator<Item = OsString>) -> io::Result<O
         nthreads: available / 2 + 1,
         libindex: 0,
         mode: AlignmentMode::Default,
+        graph_aligner: GraphAligner::default(),
         retain: RetainAlignments::Default,
         hic: false,
         bin_load: false,
@@ -112,6 +116,13 @@ pub fn process_cmdline(mut args: impl Iterator<Item = OsString>) -> io::Result<O
             Some("--tmp-dir") => result.tmpdir = option_value(&mut args, "--tmp-dir")?.into(),
             Some("--bin-load") => result.bin_load = true,
             Some("--hic") => result.hic = true,
+            Some("--graph-aligner") => {
+                let value = option_value(&mut args, "--graph-aligner")?;
+                result.graph_aligner = value
+                    .to_str()
+                    .ok_or_else(|| invalid_option("graph aligner must be UTF-8"))?
+                    .parse()?;
+            }
             Some("-Xillumina") => result.mode = AlignmentMode::Illumina,
             Some("-Xpacbio") => result.mode = AlignmentMode::PacBio,
             Some("-Xintractg") => result.mode = AlignmentMode::IntraCtg,
@@ -152,6 +163,7 @@ fn process_contigs(
     graph: &Graph,
     mode: AlignmentMode,
     retain: RetainAlignments,
+    graph_aligner: GraphAligner,
     library: &SequencingLibraryT,
     paths: &mut PathStorage,
     trusted_paths: &mut GappedPathStorage,
@@ -161,8 +173,8 @@ fn process_contigs(
     let listener = LongReadMapper::new(graph, paths, trusted_paths, library.library_type());
     notifier.subscribe(&listener, 0)?;
 
-    eprintln!("Mapping reads to graph edges");
-    let mapper = BwaReadMapper::new(graph, mode, retain)?;
+    eprintln!("Mapping graph using {}", graph_aligner.as_str());
+    let mapper = BwaReadMapper::with_aligner(graph, mode, retain, graph_aligner)?;
     let mut streams = single_easy_readers(library, false, false, false, FileReadFlags::default())?;
     notifier.process_library(&mut streams, &mapper, threads)
 }
@@ -303,6 +315,7 @@ fn write_paired_links(
 }
 
 pub fn run(args: Args) -> io::Result<()> {
+    args.graph_aligner.ensure_available()?;
     eprintln!("SPAdes sequence-to-graph mapper");
     eprintln!("Maximum # of threads to use: {}", args.nthreads);
     create_dir_all(&args.tmpdir)?;
@@ -324,6 +337,7 @@ pub fn run(args: Args) -> io::Result<()> {
                 &graph,
                 args.mode,
                 args.retain,
+                args.graph_aligner,
                 library,
                 &mut path_storage,
                 &mut trusted_paths,
@@ -331,13 +345,14 @@ pub fn run(args: Args) -> io::Result<()> {
             )?;
         } else {
             let mut gap_storage = GapStorage::new();
-            pacbio_align_library(
+            pacbio_align_library_with_aligner(
                 &graph,
                 library,
                 &mut path_storage,
                 &mut gap_storage,
                 args.nthreads,
                 PacbioProcessor::default(),
+                args.graph_aligner,
             )?;
         }
 
@@ -347,7 +362,8 @@ pub fn run(args: Args) -> io::Result<()> {
         output.flush()?;
     } else if library.is_paired() {
         let mut index = UnclusteredPairedInfoIndex::new();
-        let mapper = BwaReadMapper::new(&graph, args.mode, args.retain)?;
+        let mapper =
+            BwaReadMapper::with_aligner(&graph, args.mode, args.retain, args.graph_aligner)?;
         if !args.bin_load || !ReadConverter::load_lib_if_exists(library)? {
             ReadConverter::convert_to_binary_with_threads(
                 library,

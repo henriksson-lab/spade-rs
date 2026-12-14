@@ -2,6 +2,7 @@
 """Run opt-in SPAdes release parity checks on cached public read prefixes."""
 
 import argparse
+import filecmp
 import gzip
 import hashlib
 import json
@@ -155,6 +156,55 @@ def run_fixture(binary, name, fixture, reads, work):
     print(f"{name}: {len(fixture['expected_sha256'])} artifacts match pinned SPAdes", flush=True)
 
 
+def compare_careful(legacy, minibwa, reads, work):
+    results = {}
+    for name, binary in (("legacy-bwa", legacy), ("minibwa", minibwa)):
+        output = work / f"ecoli-careful-{name}"
+        run_spades(
+            binary,
+            ["--only-assembler", "--careful", "-k", "21,33", "-t", "2", "-m", "16",
+             "--polishing-aligner", "bwa" if name == "legacy-bwa" else "minibwa",
+             "-1", reads[0], "-2", reads[1], "-o", output],
+            work / f"{output.name}.log",
+        )
+        for stage in ("k21", "k33", "mc_contigs", "mc_scaffolds", "terminate"):
+            marker(output, stage)
+        results[name] = output
+
+    before_polishing = (
+        "assembly_graph_after_simplification.gfa",
+        "assembly_graph_with_scaffolds.gfa",
+        "misc/assembled_contigs.fasta",
+        "misc/assembled_scaffolds.fasta",
+    )
+    for artifact in (
+        *before_polishing,
+        "contigs.fasta",
+        "scaffolds.fasta",
+    ):
+        legacy_file = results["legacy-bwa"] / artifact
+        minibwa_file = results["minibwa"] / artifact
+        if not legacy_file.stat().st_size or not minibwa_file.stat().st_size:
+            raise ValueError(f"ecoli-careful: empty {artifact}")
+        exact = filecmp.cmp(legacy_file, minibwa_file, shallow=False)
+        if artifact in before_polishing and not exact:
+            raise ValueError(f"ecoli-careful: {artifact} changed before polishing")
+        if artifact.endswith(".fasta"):
+            for name, path in (("legacy-bwa", legacy_file), ("minibwa", minibwa_file)):
+                with path.open("rb") as stream:
+                    records = bases = 0
+                    for line in stream:
+                        if line.startswith(b">"):
+                            records += 1
+                        else:
+                            bases += len(line.strip())
+                if records == 0 or bases == 0:
+                    raise ValueError(f"{path}: no assembled sequences")
+                print(f"ecoli-careful {name} {artifact}: {records} records, {bases} bases")
+        status = "match byte for byte" if exact else "differ"
+        print(f"ecoli-careful {artifact}: backends {status}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -164,6 +214,10 @@ def main():
         "--spades", default=DEFAULT_SPADES, type=Path, help="path to the release spades executable"
     )
     parser.add_argument("--work-root", type=Path, help="parent directory for retained run output")
+    parser.add_argument(
+        "--compare-careful-with", metavar="MINIBWA_SPADES", type=Path,
+        help="also compare E. coli careful assembly with a default minibwa build",
+    )
     parser.add_argument(
         "--fetch-inputs", action="store_true", help="fetch missing cached reads with fastq-dump"
     )
@@ -178,6 +232,8 @@ def main():
     names = args.fixtures or list(FIXTURES)
     if len(set(names)) != len(names) or any(name not in FIXTURES for name in names):
         parser.error(f"choose each fixture at most once from {', '.join(FIXTURES)}")
+    if args.compare_careful_with and "ecoli-isolate-restart" not in names:
+        parser.error("--compare-careful-with requires the ecoli-isolate-restart fixture")
 
     try:
         fixture_dir = args.fixture_dir.resolve()
@@ -190,12 +246,18 @@ def main():
         binary = args.spades.resolve()
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise ValueError(f"SPAdes executable unavailable: {binary}")
+        if args.compare_careful_with:
+            minibwa = args.compare_careful_with.resolve()
+            if not minibwa.is_file() or not os.access(minibwa, os.X_OK):
+                raise ValueError(f"SPAdes executable unavailable: {minibwa}")
         if args.work_root:
             args.work_root.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="spades-real-data-", dir=args.work_root)).resolve()
         print(f"Retaining run logs and artifacts in {work}", flush=True)
         for name in names:
             run_fixture(binary, name, FIXTURES[name], reads[name], work)
+        if args.compare_careful_with:
+            compare_careful(binary, minibwa, reads["ecoli-isolate-restart"], work)
     except (OSError, EOFError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1

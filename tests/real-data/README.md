@@ -2,7 +2,7 @@
 
 These opt-in tests compare a release Rust executable with output hashes from pinned native SPAdes `76a8a75d7d50ac8b6b462483b95f630a0d417a7f`. Each fixture uses the first 200,000 original-quality paired reads of one public experiment. The repository contains the provenance, hashes, and test runner. By default the runner works offline against a local cache.
 
-Run the **Real-data parity** workflow manually from GitHub Actions to build the release launcher and exercise both cases on Linux. It caches the verified read prefixes, retains assembly logs, and reports total wall time and peak RSS. The regular build matrix runs separately.
+Run the **Real-data parity** workflow manually from GitHub Actions to check the pinned outputs with legacy BWA on Linux and compare both builds on a careful E. coli assembly. It caches the verified read prefixes, retains assembly logs, and reports total wall time and peak RSS. The regular build matrix runs separately.
 
 | Fixture | Reads | Workflow |
 |---|---|---|
@@ -21,6 +21,8 @@ python3 tests/real-data/run.py \
 ```
 
 Both fixtures run by default. Append a fixture name to run just that case. Use `--verify-inputs` to validate the cache before running SPAdes. Each invocation writes to a new subdirectory and reports its path. Keep that directory when diagnosing a failure. The runner uses one assembly thread and a 16 GiB configured limit for both cases to match the golden runs. The bounded samples occupy approximately 71 MiB together when gzip-compressed, with intermediate graphs and binary reads written below the work directory.
+
+Pass `--compare-careful-with /path/to/default/spades` alongside the legacy build in `--spades` to also run `--only-assembler --careful` at two threads on the same E. coli reads. The comparison checks that both runs complete both polishing stages, reproduce the same pre-polish graphs and FASTAs, and produce nonempty polished sequences. It reports exact file matches and FASTA counts for each backend. The legacy fixture hashes above still check pinned upstream outputs.
 
 ## Prepare a cache once
 

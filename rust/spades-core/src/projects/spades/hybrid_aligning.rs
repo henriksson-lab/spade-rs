@@ -9,7 +9,7 @@ use std::sync::{Mutex, RwLock};
 use std::thread;
 
 use super::hybrid_gap_closer::{GapStorage, HybridGapCloser, spoa_consensus, trivial_consensus};
-use crate::common::alignment::bwa_index::AlignmentMode;
+use crate::common::alignment::bwa_index::{AlignmentMode, GraphAligner};
 use crate::common::alignment::gap_info::{
     GapDescription, GapRead, create_gap_info_try_fix_overlap,
 };
@@ -371,12 +371,32 @@ pub fn pacbio_align_library(
     thread_count: usize,
     pb: PacbioProcessor,
 ) -> io::Result<()> {
+    pacbio_align_library_with_aligner(
+        graph,
+        library,
+        path_storage,
+        gap_storage,
+        thread_count,
+        pb,
+        GraphAligner::default(),
+    )
+}
+
+pub fn pacbio_align_library_with_aligner(
+    graph: &Graph,
+    library: &SequencingLibraryBase,
+    path_storage: &mut PathStorage,
+    gap_storage: &mut GapStorage,
+    thread_count: usize,
+    pb: PacbioProcessor,
+    graph_aligner: GraphAligner,
+) -> io::Result<()> {
     let mode = if library.library_type() == LibraryType::PacBioReads {
         AlignmentMode::PacBio
     } else {
         AlignmentMode::Ont2D
     };
-    let galigner = GAligner::new(graph, pb, mode)?;
+    let galigner = GAligner::with_aligner(graph, pb, mode, graph_aligner)?;
     let mut aligner = PacbioAligner::new(
         graph,
         &galigner,
@@ -498,13 +518,14 @@ impl AssemblyStage<AssemblyContext> for HybridLibrariesAligning {
             let thread_count = context.launch.max_threads;
             let mut gaps = GapStorage::new();
             if should_align_with_pacbio_aligner(library_type) {
-                pacbio_align_library(
+                pacbio_align_library_with_aligner(
                     &context.pack.graph,
                     library,
                     &mut context.pack.long_reads[index],
                     &mut gaps,
                     thread_count,
                     self.pb,
+                    context.launch.graph_aligner,
                 )?;
             } else {
                 self.align_with_basic_mapper(context, index, &mut gaps)?;

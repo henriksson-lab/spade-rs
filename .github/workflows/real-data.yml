@@ -42,15 +42,18 @@ jobs:
           export PATH="$RUNNER_TEMP/$toolkit/bin:$PATH"
           python3 tests/real-data/run.py --fixture-dir "$RUNNER_TEMP/spades-fixtures" --fetch-inputs --verify-inputs
 
-      - name: Build the release launcher
+      - name: Build both release configurations
         run: |
           rustup update stable --no-self-update
           cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades --features legacy-bwa
+          cp rust/target/release/spades "$RUNNER_TEMP/spades-legacy"
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades
 
-      - name: Compare with pinned upstream outputs
+      - name: Check legacy parity and compare careful assembly backends
         run: |
           /usr/bin/time -v python3 tests/real-data/run.py \
-            --spades rust/target/release/spades \
+            --spades "$RUNNER_TEMP/spades-legacy" \
+            --compare-careful-with rust/target/release/spades \
             --fixture-dir "$RUNNER_TEMP/spades-fixtures" \
             --work-root "$RUNNER_TEMP/spades-test-output"
 

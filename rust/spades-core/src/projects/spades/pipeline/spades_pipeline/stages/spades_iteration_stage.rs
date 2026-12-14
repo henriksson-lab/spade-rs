@@ -9,7 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::common::{configs::config_common::InfoTree, pipeline::stage::Checkpoints};
+use crate::common::{
+    configs::{config_common::InfoTree, launch_info::LaunchInfo},
+    pipeline::stage::Checkpoints,
+};
 
 use super::super::{
     options_storage::{
@@ -200,6 +203,14 @@ impl IterationStage {
         }
         if let Some(path) = &assembly.series_analysis {
             parameters.push(("series_analysis", info_path(path)?));
+        }
+        if let Some(aligner) = assembly.graph_aligner {
+            let config = InfoTree::from_path(filename)?;
+            if LaunchInfo::configured_graph_aligner(&config).ok().flatten() != Some(aligner) {
+                // The old setting may come from an included template.
+                let mut file = fs::OpenOptions::new().append(true).open(filename)?;
+                writeln!(file, "\ngraph_aligner {}", aligner.as_str())?;
+            }
         }
         if let Some(enabled) = execution.stage_diagnostics {
             if InfoTree::from_path(filename)?.contains_direct("stage_diagnostics") {

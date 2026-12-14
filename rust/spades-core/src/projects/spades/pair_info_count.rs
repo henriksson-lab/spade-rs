@@ -7,7 +7,7 @@ use std::io;
 
 use crate::common::{
     alignment::{
-        bwa_index::{AlignmentMode, RetainAlignments},
+        bwa_index::{AlignmentMode, GraphAligner, RetainAlignments},
         bwa_sequence_mapper::BwaReadMapper,
         edge_index::EdgeIndex,
         kmer_mapper::KmerMapper,
@@ -136,16 +136,18 @@ fn choose_proper_mapper<'a>(
     index: &'a EdgeIndex,
     substitutions: &'a KmerMapper,
     library: &SequencingLibraryT,
+    graph_aligner: GraphAligner,
 ) -> io::Result<Box<dyn SequenceMapper + 'a>> {
     let kind = library.library_type();
     if kind == LibraryType::MatePairs
         || (kind == LibraryType::PairedEnd
             && library.data().unmerged_read_length < graph.k() as usize)
     {
-        return Ok(Box::new(BwaReadMapper::new(
+        return Ok(Box::new(BwaReadMapper::with_aligner(
             graph,
             AlignmentMode::Default,
             RetainAlignments::Default,
+            graph_aligner,
         )?));
     }
     Ok(Box::new(BasicSequenceMapper::new(
@@ -213,10 +215,17 @@ impl PairInfoCount {
         edge_length_threshold: usize,
         readers: usize,
         local_replay: bool,
+        graph_aligner: GraphAligner,
     ) -> io::Result<bool> {
         let mapper = prepare_mapping(
             map_lib,
-            choose_proper_mapper(&pack.graph, &pack.edge_index, &pack.kmer_mapper, reads),
+            choose_proper_mapper(
+                &pack.graph,
+                &pack.edge_index,
+                &pack.kmer_mapper,
+                reads,
+                graph_aligner,
+            ),
         )?;
         let data = reads.data();
         let cache = if local_replay && data.binary_reads_info.chunk_num == 1 {
@@ -307,11 +316,18 @@ impl PairInfoCount {
         use_binary: bool,
         map_paired: bool,
         obtain_paths: bool,
+        graph_aligner: GraphAligner,
     ) -> io::Result<usize> {
         let kind = reads.library_type();
         let mapper = prepare_mapping(
             map_lib,
-            choose_proper_mapper(&pack.graph, &pack.edge_index, &pack.kmer_mapper, reads),
+            choose_proper_mapper(
+                &pack.graph,
+                &pack.edge_index,
+                &pack.kmer_mapper,
+                reads,
+                graph_aligner,
+            ),
         )?;
         let paths = &mut pack.long_reads[index];
         let trusted = &mut pack.trusted_paths[index];
@@ -363,6 +379,7 @@ impl PairInfoCount {
         local_replay: bool,
     ) -> io::Result<()> {
         let mode = context.launch.mode;
+        let graph_aligner = context.launch.graph_aligner;
         let mut length_threshold = self.config.min_edge_length;
         if !mode.is_metagenomic_pipeline() {
             length_threshold = length_threshold.max(nx(&context.pack.graph, 50.0));
@@ -387,6 +404,7 @@ impl PairInfoCount {
                     false,
                     false,
                     obtain_paths,
+                    graph_aligner,
                 )?;
                 continue;
             }
@@ -399,6 +417,7 @@ impl PairInfoCount {
                     length_threshold,
                     readers,
                     local_replay,
+                    graph_aligner,
                 )?
             {
                 continue;
@@ -415,6 +434,7 @@ impl PairInfoCount {
                     true,
                     true,
                     obtain_paths,
+                    graph_aligner,
                 )?;
             }
         }

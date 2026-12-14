@@ -61,6 +61,11 @@ fn internal_stage(args: &[OsString]) -> io::Result<()> {
 
 fn run(invocation: spades_cli::ResolvedInvocation) -> io::Result<()> {
     let options = invocation.options;
+    if let Some(aligner) = options.assembly.graph_aligner
+        && !options.execution.only_generate_config.unwrap_or_default()
+    {
+        aligner.ensure_available()?;
+    }
     if let Some(aligner) = options.correction.polishing_aligner
         && let Some(feature) = aligner.missing_feature()
         && !options.execution.only_generate_config.unwrap_or_default()

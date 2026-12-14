@@ -4,7 +4,7 @@
 
 use std::io;
 
-use super::bwa_index::{AlignmentMode, BwaIndex, RetainAlignments};
+use super::bwa_index::{AlignmentMode, BwaIndex, GraphAligner, RetainAlignments};
 use super::sequence_mapper::AbstractSequenceMapper;
 use super::sequence_mapper_fwd::SequenceMapper;
 use crate::common::assembly_graph::core::graph::EdgeId;
@@ -24,9 +24,18 @@ impl<'a> BwaReadMapper<'a> {
         mode: AlignmentMode,
         retain: RetainAlignments,
     ) -> io::Result<Self> {
+        Self::with_aligner(graph, mode, retain, GraphAligner::default())
+    }
+
+    pub fn with_aligner(
+        graph: &'a PositionGraph,
+        mode: AlignmentMode,
+        retain: RetainAlignments,
+        aligner: GraphAligner,
+    ) -> io::Result<Self> {
         Ok(Self {
             base: AbstractSequenceMapper::new(graph),
-            index: BwaIndex::new(graph, mode, retain)?,
+            index: BwaIndex::with_aligner(graph, mode, retain, aligner)?,
         })
     }
 }

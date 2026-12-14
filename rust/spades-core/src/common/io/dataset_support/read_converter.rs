@@ -174,7 +174,7 @@ impl ReadConverter {
         Self::write_binary_info(&info_filename, &mut data)
     }
 
-    fn write_binary_info(filename: &Path, data: &mut LibraryData) -> io::Result<()> {
+    pub(crate) fn write_binary_info(filename: &Path, data: &mut LibraryData) -> io::Result<()> {
         let directory = filename
             .parent()
             .filter(|path| !path.as_os_str().is_empty())

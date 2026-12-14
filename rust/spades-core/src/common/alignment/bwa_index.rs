@@ -2,20 +2,108 @@
 // Copyright (c) 2016-2022 Saint Petersburg State University
 // All Rights Reserved. See upstream LICENSE for details.
 
+use std::{io, str::FromStr};
+
 use crate::common::assembly_graph::core::graph::EdgeId;
 use crate::common::assembly_graph::index::edge_position_index::PositionGraph;
 use crate::common::assembly_graph::paths::mapping_path::{MappingPath, MappingRange};
 use crate::common::sequence::range::Range;
+use crate::common::sequence::sequence::Sequence;
 
 #[cfg(feature = "legacy-bwa")]
 mod legacy;
-#[cfg(not(feature = "legacy-bwa"))]
 mod mini;
 
-#[cfg(feature = "legacy-bwa")]
-pub use legacy::BwaIndex;
+/// Aligner for graph mapping paths that use a BWA-style index.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GraphAligner {
+    #[cfg_attr(feature = "legacy-bwa", default)]
+    Bwa,
+    #[cfg_attr(not(feature = "legacy-bwa"), default)]
+    Minibwa,
+}
+
+impl GraphAligner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bwa => "bwa",
+            Self::Minibwa => "minibwa",
+        }
+    }
+
+    pub fn ensure_available(self) -> io::Result<()> {
+        #[cfg(not(feature = "legacy-bwa"))]
+        if self == Self::Bwa {
+            return Err(legacy_bwa_disabled());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(feature = "legacy-bwa"))]
-pub use mini::BwaIndex;
+fn legacy_bwa_disabled() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the bwa graph aligner requires the legacy-bwa feature",
+    )
+}
+
+impl FromStr for GraphAligner {
+    type Err = io::Error;
+
+    fn from_str(name: &str) -> io::Result<Self> {
+        match name {
+            "bwa" => Ok(Self::Bwa),
+            "minibwa" => Ok(Self::Minibwa),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown graph aligner {name}, expected minibwa or bwa"),
+            )),
+        }
+    }
+}
+
+enum Backend<'a> {
+    #[cfg(feature = "legacy-bwa")]
+    Bwa(legacy::BwaIndex<'a>),
+    Minibwa(mini::BwaIndex<'a>),
+}
+
+pub struct BwaIndex<'a>(Backend<'a>);
+
+impl<'a> BwaIndex<'a> {
+    pub fn new(
+        graph: &'a PositionGraph,
+        mode: AlignmentMode,
+        retain: RetainAlignments,
+    ) -> io::Result<Self> {
+        Self::with_aligner(graph, mode, retain, GraphAligner::default())
+    }
+
+    pub fn with_aligner(
+        graph: &'a PositionGraph,
+        mode: AlignmentMode,
+        retain: RetainAlignments,
+        aligner: GraphAligner,
+    ) -> io::Result<Self> {
+        let backend = match aligner {
+            #[cfg(feature = "legacy-bwa")]
+            GraphAligner::Bwa => Backend::Bwa(legacy::BwaIndex::new(graph, mode, retain)?),
+            #[cfg(not(feature = "legacy-bwa"))]
+            GraphAligner::Bwa => return Err(legacy_bwa_disabled()),
+            GraphAligner::Minibwa => Backend::Minibwa(mini::BwaIndex::new(graph, mode, retain)?),
+        };
+        Ok(Self(backend))
+    }
+
+    pub fn align_sequence(&self, sequence: &Sequence, only_simple: bool) -> MappingPath<EdgeId> {
+        match &self.0 {
+            #[cfg(feature = "legacy-bwa")]
+            Backend::Bwa(index) => index.align_sequence(sequence, only_simple),
+            Backend::Minibwa(index) => index.align_sequence(sequence, only_simple),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AlignmentMode {
