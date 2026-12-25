@@ -6,6 +6,18 @@ A Rust port of [SPAdes](https://github.com/ablab/spades) `4.4.0-dev`, a genome a
 - HMMER and Easel run in Rust. PathRacer and biosynthetic gene cluster workflows have been checked against the pinned implementation.
 - The build matrix covers Linux, Apple Silicon macOS, Intel macOS, and 64-bit Windows.
 
+## This is an LLM-mediated faithful translation, not the original code
+
+* You can [see how we approach translations here](https://github.com/henriksson-lab/rustification)
+* In short, we mostly agree with [this manifesto](https://rewrites.bio/)
+* **Check the original GitHub pages for information about the package**. This README is kept sparse on purpose. It is not meant to be the primary source of information.
+* Translations are not endorsed by the original authors unless otherwise noted. **Do not send bug
+  reports to the original developers**. Use the Rust translation GitHub issues page instead.
+* If this is scientific code and you use it for your research:
+  * Please cite the original authors
+  * Behavior is not guaranteed to be the same as the original version. Be sure to specify the git commit hash of the Rust translation
+  * If you like our translations, feel free to also cite [our preprint](https://doi.org/10.48550/arXiv.2608.13029)
+
 ## About this translation
 
 This LLM-assisted port aims to reproduce the pinned SPAdes outputs. The source layout and function names follow upstream where practical so changes can be audited against the original. The Rust library lets applications call stages directly, capture their logs, and reuse loaded indexes. See the [SPAdes manual](https://ablab.github.io/spades/) for assembly guidance and report port-specific bugs in the [spade-rs issue tracker](https://github.com/henriksson-lab/spade-rs/issues).
