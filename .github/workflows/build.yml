@@ -44,7 +44,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           rustup update stable --no-self-update
-          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins --features spades-cli/modern-aligners,spades-cli/sra
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins --features spades-cli/cli,spades-cli/modern-aligners,spades-cli/sra
 
       - name: Install MinGW build dependencies
         if: runner.os == 'Windows'
@@ -67,4 +67,4 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
-          cargo +stable-x86_64-pc-windows-gnu build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins --features spades-cli/modern-aligners
+          cargo +stable-x86_64-pc-windows-gnu build --manifest-path rust/Cargo.toml --release --locked --workspace --lib --bins --features spades-cli/cli,spades-cli/modern-aligners

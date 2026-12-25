@@ -30,7 +30,7 @@ Build the launcher from a checkout.
 
 ```sh
 git submodule update --init spades
-cargo build --manifest-path rust/Cargo.toml --release --locked --bin spades
+cargo build --manifest-path rust/Cargo.toml --release --locked --features spades-cli/cli --bin spades
 ```
 
 The executable is `rust/target/release/spades`. See the [build and packaging instructions](PORTING_PLAN.md#building-the-rust-launcher) for system dependencies and release notices.

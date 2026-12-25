@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 pub mod options_parser;
 pub mod resume;
 #[doc(hidden)]

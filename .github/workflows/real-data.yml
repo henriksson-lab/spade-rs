@@ -45,9 +45,9 @@ jobs:
       - name: Build both release configurations
         run: |
           rustup update stable --no-self-update
-          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades --features legacy-bwa
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades --features spades-cli/cli,legacy-bwa
           cp rust/target/release/spades "$RUNNER_TEMP/spades-legacy"
-          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades
+          cargo +stable build --manifest-path rust/Cargo.toml --release --locked --bin spades --features spades-cli/cli
 
       - name: Check legacy parity and compare careful assembly backends
         run: |
