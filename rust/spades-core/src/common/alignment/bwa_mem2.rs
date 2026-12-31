@@ -1,92 +1,31 @@
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, BufWriter, Write},
-    panic::{self, AssertUnwindSafe},
-    path::{Path, absolute},
+    path::Path,
 };
 
-use bwa_mem2_pure_rs::bwa_mem2::{
-    bntseq::bns_fasta2bntseq,
-    bwa::{bseq_classify, bseq_read_orig, bseq1_t},
-    bwamem::{MEM_F_PE, mem_opt_init, mem_opt_t, mem_process_seqs, worker_t},
-    fastmap::{ktp_aux_t, memory_alloc},
-    fmi_search::FMI_search,
-    kseq::kseq_t,
-};
+use bwa_mem2_pure_rs::mem_api::{MemAligner, PairedRead, SingleRead};
 use flate2::bufread::MultiGzDecoder;
+
+use crate::common::io::reads::kseq::{Kseq, KseqRead};
 
 /// A loaded BWA-MEM2 reference and its reusable mapping workspace.
 pub struct ReferenceIndex {
-    worker: worker_t,
-    _scratch: Option<tempfile::TempDir>,
+    aligner: MemAligner,
 }
 
 impl ReferenceIndex {
-    /// Builds and loads the stock BWA-MEM2 nucleotide index in private scratch.
+    /// Builds the BWA-MEM2 nucleotide index in memory.
     pub fn build(reference: &Path, threads: usize) -> io::Result<Self> {
         thread_count(threads)?;
-        let reference = absolute(reference)?;
-        let scratch = tempfile::Builder::new()
-            .prefix("spades-bwa-mem2-")
-            .tempdir()?;
-        let index_path = scratch.path().join("reference");
-        let prefix = utf8_path(&index_path)?;
-        let mut input = BufReader::new(File::open(&reference)?);
-        let gzip = input.fill_buf()?.starts_with(&[0x1f, 0x8b]);
-        let input: Box<dyn BufRead> = if gzip {
-            Box::new(BufReader::new(MultiGzDecoder::new(input)))
-        } else {
-            Box::new(input)
-        };
-        let length = index_operation("packing the reference", || {
-            bns_fasta2bntseq(input, prefix, 1)
-        })?;
-        if length == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty BWA-MEM2 reference",
-            ));
-        }
-        let status = index_operation("building the index", || {
-            let mut reference = FMI_search::ctor(prefix);
-            reference.build_index()
-        })?;
-        if status != 0 {
-            return Err(io::Error::other(format!(
-                "BWA-MEM2 index failed with status {status}"
-            )));
-        }
-        let mut index = Self::open(&index_path)?;
-        // The loaded BNT table retains an open PAC file. Keep the directory
-        // until the worker is dropped, including on Windows.
-        index._scratch = Some(scratch);
-        Ok(index)
+        let aligner = MemAligner::from_fasta(open_text(reference)?, threads).map_err(to_io)?;
+        Ok(Self { aligner })
     }
 
     /// Loads a previously built BWA-MEM2 index.
     pub fn open(prefix: &Path) -> io::Result<Self> {
-        let prefix = utf8_path(prefix)?;
-        for suffix in [".bwt.2bit.64", ".ann", ".amb", ".pac"] {
-            File::open(format!("{prefix}{suffix}"))?;
-        }
-        let reference = index_operation("loading the index", || {
-            let mut reference = FMI_search::ctor(prefix);
-            reference.load_index();
-            reference
-        })?;
-        if reference.base.idx.bns.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid BWA-MEM2 index",
-            ));
-        }
-        Ok(Self {
-            worker: worker_t {
-                fmi: Some(reference),
-                ..Default::default()
-            },
-            _scratch: None,
-        })
+        let aligner = MemAligner::new(prefix, 1).map_err(to_io)?;
+        Ok(Self { aligner })
     }
 
     /// Writes SAM for one single-end or interlaced file, or two mate files.
@@ -113,62 +52,34 @@ impl ReferenceIndex {
                 "the BWA-MEM2 output path is also a read input",
             ));
         }
-        let mut first = kseq_t::from_path(utf8_path(first)?)?;
+        let mut first = Kseq::new(open_text(first)?);
         let mut second = second
-            .map(|path| kseq_t::from_path(utf8_path(path)?))
+            .map(|path| open_text(path).map(Kseq::new))
             .transpose()?;
-        let mut options = *mem_opt_init();
-        options.n_threads = thread_count(threads)?;
-        if second.is_some() {
-            options.flag |= MEM_F_PE;
-        }
-        let chunk_size = options.chunk_size * i64::from(options.n_threads);
+        self.aligner.opt_mut().n_threads = thread_count(threads)?;
+        let batch_bases = self.aligner.batch_bases();
         let parent = output.parent().filter(|path| !path.as_os_str().is_empty());
         let mut temp = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))?;
         {
             let mut writer = BufWriter::with_capacity(1 << 20, temp.as_file_mut());
-            self.write_header(&mut writer)?;
-            // Same initial workspace and batch boundary as fastmap::process.
-            if self.worker.nthreads != options.n_threads as i16 || self.worker.mmc.lim.is_empty() {
-                let expected_reads = i32::try_from(chunk_size / 151 + 10)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-                let aux = ktp_aux_t {
-                    opt: Some(Box::new(options.clone())),
-                    ..Default::default()
-                };
-                memory_alloc(&aux, &mut self.worker, expected_reads, options.n_threads);
-            }
-            let mut processed = 0;
+            let header = self.aligner.sam_header().map_err(to_io)?;
+            writer.write_all(header.as_bytes())?;
             loop {
-                let mut count = 0;
-                let mut bases = 0;
-                let mut records = bseq_read_orig(
-                    chunk_size,
-                    &mut count,
-                    &mut first,
-                    second.as_mut(),
-                    &mut bases,
-                );
-                if records.is_empty() {
+                let batch = read_batch(&mut first, second.as_mut(), batch_bases)?;
+                if batch.is_empty() {
                     break;
                 }
-                for read in &mut records {
-                    read.comment = None;
-                }
-                if interlaced {
-                    self.map_interlaced(&options, processed, count, &mut records, &mut writer)?;
+                let sam = if second.is_some() {
+                    self.map_pairs(&batch)?
+                } else if interlaced {
+                    self.map_interlaced(&batch)?
                 } else {
-                    mem_process_seqs(
-                        &mut options,
-                        processed,
-                        count,
-                        &mut records,
-                        None,
-                        &mut self.worker,
-                    );
-                    write_records(records, &mut writer)?;
+                    let reads: Vec<_> = batch.iter().map(Read::single).collect();
+                    self.aligner.align_single(&reads).map_err(to_io)?
+                };
+                for records in sam {
+                    writer.write_all(records.as_bytes())?;
                 }
-                processed += i64::from(count);
             }
             writer.flush()?;
         }
@@ -177,92 +88,156 @@ impl ReferenceIndex {
             .map_err(|error| error.error)
     }
 
-    fn write_header(&self, writer: &mut impl Write) -> io::Result<()> {
-        let reference = self
-            .worker
-            .fmi
-            .as_ref()
-            .and_then(|fmi| fmi.base.idx.bns.as_ref())
-            .ok_or_else(|| io::Error::other("BWA-MEM2 index is not loaded"))?;
-        for contig in &reference.anns {
-            let alt = if contig.is_alt != 0 { "\tAH:*" } else { "" };
-            writeln!(writer, "@SQ\tSN:{}\tLN:{}{alt}", contig.name, contig.len)?;
-        }
-        writeln!(writer, "@PG\tID:bwa-mem2\tPN:bwa-mem2")
+    fn map_pairs(&mut self, batch: &[Read]) -> io::Result<Vec<String>> {
+        let pairs = batch
+            .chunks_exact(2)
+            .map(|mates| {
+                if mates[0].name != mates[1].name {
+                    return Err(invalid_data(format!(
+                        "paired reads have different names: {} and {}",
+                        mates[0].name, mates[1].name
+                    )));
+                }
+                Ok(pair(&mates[0], &mates[1]))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        self.aligner.align_paired(&pairs).map_err(to_io)
     }
 
-    fn map_interlaced(
-        &mut self,
-        options: &mem_opt_t,
-        processed: i64,
-        count: i32,
-        records: &mut Vec<bseq1_t>,
-        writer: &mut impl Write,
-    ) -> io::Result<()> {
-        let mut options = options.clone();
-        if records.len().is_multiple_of(2)
-            && records
-                .chunks_exact(2)
-                .all(|pair| pair[0].name == pair[1].name)
+    /// Like BWA-MEM2's smart pairing: adjacent reads of the same name are mates, the others are
+    /// single. Each group is aligned separately, and the input order restored.
+    fn map_interlaced(&mut self, batch: &[Read]) -> io::Result<Vec<String>> {
+        let mut singles = Vec::new();
+        let mut single_ids = Vec::new();
+        let mut pairs = Vec::new();
+        let mut pair_ids = Vec::new();
+        let mut id = 0;
+        while let Some(read) = batch.get(id) {
+            match batch.get(id + 1).filter(|mate| mate.name == read.name) {
+                Some(mate) => {
+                    pairs.push(pair(read, mate));
+                    pair_ids.extend([id, id + 1]);
+                    id += 2;
+                }
+                None => {
+                    singles.push(read.single());
+                    single_ids.push(id);
+                    id += 1;
+                }
+            }
+        }
+        let single_sam = self.aligner.align_single(&singles).map_err(to_io)?;
+        let pair_sam = self.aligner.align_paired(&pairs).map_err(to_io)?;
+        let mut sam = vec![String::new(); batch.len()];
+        for (id, records) in single_ids
+            .into_iter()
+            .zip(single_sam)
+            .chain(pair_ids.into_iter().zip(pair_sam))
         {
-            options.flag |= MEM_F_PE;
-            mem_process_seqs(
-                &mut options,
-                processed,
-                count,
-                records,
-                None,
-                &mut self.worker,
-            );
-            return write_records(records.drain(..), writer);
+            sam[id] = records;
         }
-
-        // The BWA-MEM2 smart-pairing pipeline processes each subset separately,
-        // then restores input order via the original bseq ID.
-        let mut counts = [0; 2];
-        let mut groups = [Vec::new(), Vec::new()];
-        bseq_classify(count, records, &mut counts, &mut groups);
-        let mut sam_by_id = vec![None; count as usize];
-        for (group, reads) in groups.iter_mut().enumerate() {
-            if reads.is_empty() {
-                continue;
-            }
-            let offset = if group == 0 {
-                options.flag &= !MEM_F_PE;
-                processed
-            } else {
-                options.flag |= MEM_F_PE;
-                processed + i64::from(counts[0])
-            };
-            mem_process_seqs(
-                &mut options,
-                offset,
-                counts[group],
-                reads,
-                None,
-                &mut self.worker,
-            );
-            for record in reads {
-                sam_by_id[record.id as usize] = record.sam.take();
-            }
-        }
-        for sam in sam_by_id.into_iter().flatten() {
-            writer.write_all(sam.as_bytes())?;
-        }
-        Ok(())
+        Ok(sam)
     }
 }
 
-fn write_records(
-    reads: impl IntoIterator<Item = bseq1_t>,
-    writer: &mut impl Write,
-) -> io::Result<()> {
-    for read in reads {
-        if let Some(sam) = read.sam {
-            writer.write_all(sam.as_bytes())?;
+struct Read {
+    name: String,
+    sequence: Vec<u8>,
+    /// Empty for FASTA.
+    quality: Vec<u8>,
+}
+
+impl Read {
+    fn single(&self) -> SingleRead<'_> {
+        SingleRead {
+            name: &self.name,
+            seq: &self.sequence,
+            qual: &self.quality,
         }
     }
-    Ok(())
+}
+
+fn pair<'a>(first: &'a Read, second: &'a Read) -> PairedRead<'a> {
+    PairedRead {
+        name: &first.name,
+        r1: &first.sequence,
+        q1: &first.quality,
+        r2: &second.sequence,
+        q2: &second.quality,
+    }
+}
+
+type Reader = Kseq<Box<dyn BufRead>>;
+
+/// Reads whole pairs until there are `batch_bases` bases, as BWA-MEM2 does. The batches affect
+/// the estimated insert size. Mates of two files alternate.
+fn read_batch(
+    first: &mut Reader,
+    mut second: Option<&mut Reader>,
+    batch_bases: u64,
+) -> io::Result<Vec<Read>> {
+    let mut batch = Vec::new();
+    let mut bases = 0;
+    while bases < batch_bases || !batch.len().is_multiple_of(2) {
+        let read = next_read(first)?;
+        if let Some(second) = second.as_deref_mut() {
+            match (read, next_read(second)?) {
+                (Some(read), Some(mate)) => {
+                    bases += (read.sequence.len() + mate.sequence.len()) as u64;
+                    batch.extend([read, mate]);
+                }
+                (None, None) => break,
+                _ => {
+                    eprintln!("Warning: the two read files have different numbers of reads.");
+                    break;
+                }
+            }
+        } else if let Some(read) = read {
+            bases += read.sequence.len() as u64;
+            batch.push(read);
+        } else {
+            break;
+        }
+    }
+    Ok(batch)
+}
+
+fn next_read(reader: &mut Reader) -> io::Result<Option<Read>> {
+    let is_fastq = match reader.read()? {
+        KseqRead::Eof => return Ok(None),
+        KseqRead::Record => reader.is_fastq(),
+        KseqRead::TruncatedQuality => {
+            let name = String::from_utf8_lossy(&reader.record().name);
+            return Err(invalid_data(format!("read {name} has truncated qualities")));
+        }
+    };
+    let record = reader.record();
+    // Drop the mate number, as BWA-MEM2 does.
+    let name = match record.name.as_slice() {
+        [name @ .., b'/', b'0'..=b'9'] if !name.is_empty() => name,
+        name => name,
+    };
+    let quality = record.quality.as_deref().filter(|_| is_fastq);
+    Ok(Some(Read {
+        name: String::from_utf8(name.to_vec())
+            .map_err(|_| invalid_data("a read name is not valid UTF-8".to_string()))?,
+        sequence: record.sequence.clone(),
+        quality: quality.unwrap_or_default().to_vec(),
+    }))
+}
+
+/// Opens a text file, plain or gzip.
+fn open_text(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let mut input = BufReader::with_capacity(1 << 16, File::open(path)?);
+    let gzip = input.fill_buf()?.starts_with(&[0x1f, 0x8b]);
+    Ok(if gzip {
+        Box::new(BufReader::with_capacity(
+            1 << 16,
+            MultiGzDecoder::new(input),
+        ))
+    } else {
+        Box::new(input)
+    })
 }
 
 fn thread_count(threads: usize) -> io::Result<i32> {
@@ -273,24 +248,10 @@ fn thread_count(threads: usize) -> io::Result<i32> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid BWA-MEM2 thread count"))
 }
 
-fn utf8_path(path: &Path) -> io::Result<&str> {
-    path.to_str()
-        .filter(|name| !name.contains('\0'))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid BWA-MEM2 path {}", path.display()),
-            )
-        })
+fn invalid_data(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn index_operation<T>(action: &str, run: impl FnOnce() -> T) -> io::Result<T> {
-    panic::catch_unwind(AssertUnwindSafe(run)).map_err(|reason| {
-        let message = reason
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| reason.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown error");
-        io::Error::other(format!("BWA-MEM2 failed while {action}: {message}"))
-    })
+fn to_io(error: bwa_mem2_pure_rs::Error) -> io::Error {
+    io::Error::other(format!("BWA-MEM2 failed: {error}"))
 }

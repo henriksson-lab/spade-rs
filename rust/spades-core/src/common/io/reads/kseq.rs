@@ -27,48 +27,57 @@
 
 use std::io::{self, BufRead};
 
-pub(super) const BUFFER_SIZE: usize = 16_384;
+pub(crate) const BUFFER_SIZE: usize = 16_384;
 
 #[derive(Default)]
-pub(super) struct KseqRecord {
+pub(crate) struct KseqRecord {
     pub name: Vec<u8>,
     pub comment: Option<Vec<u8>>,
     pub sequence: Vec<u8>,
     pub quality: Option<Vec<u8>>,
 }
 
-pub(super) enum KseqRead {
+pub(crate) enum KseqRead {
     Record,
     Eof,
     TruncatedQuality,
 }
 
-pub(super) struct Kseq<R> {
+pub(crate) struct Kseq<R> {
     stream: R,
     pending_header: bool,
+    /// Whether the last record had qualities. Those in `record` can be from an earlier one.
+    is_fastq: bool,
     record: KseqRecord,
     comment_buffer: Vec<u8>,
 }
 
 impl<R: BufRead> Kseq<R> {
-    pub(super) fn new(stream: R) -> Self {
+    pub(crate) fn new(stream: R) -> Self {
         Self {
             stream,
             pending_header: false,
+            is_fastq: false,
             record: KseqRecord::default(),
             comment_buffer: Vec::new(),
         }
     }
 
-    pub(super) fn record(&self) -> &KseqRecord {
+    pub(crate) fn record(&self) -> &KseqRecord {
         &self.record
     }
 
-    pub(super) fn read(&mut self) -> io::Result<KseqRead> {
+    #[cfg(feature = "modern-aligners")]
+    pub(crate) fn is_fastq(&self) -> bool {
+        self.is_fastq
+    }
+
+    pub(crate) fn read(&mut self) -> io::Result<KseqRead> {
         if !self.pending_header && !skip_to(&mut self.stream, |c| c == b'>' || c == b'@')? {
             return Ok(KseqRead::Eof);
         }
         self.pending_header = false;
+        self.is_fastq = false;
 
         self.record.name.clear();
         let delimiter = get_until_space(&mut self.stream, &mut self.record.name)?;
@@ -115,6 +124,7 @@ impl<R: BufRead> Kseq<R> {
         if quality.len() != sequence.len() {
             return Ok(KseqRead::TruncatedQuality);
         }
+        self.is_fastq = true;
         Ok(KseqRead::Record)
     }
 }

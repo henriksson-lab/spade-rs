@@ -11,7 +11,7 @@ pub mod file_reader;
 pub mod filtering_reader_wrapper;
 pub mod header_naming;
 pub mod io_helper;
-mod kseq;
+pub(crate) mod kseq;
 pub mod longest_valid_wrapper;
 pub mod modifying_reader_wrapper;
 pub mod multifile_reader;

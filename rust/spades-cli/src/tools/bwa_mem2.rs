@@ -8,5 +8,5 @@ pub(super) fn dispatch(args: super::ToolArgs) -> ExitCode {
     let Some(argv) = super::utf8_args("bwa-mem2", args) else {
         return ExitCode::FAILURE;
     };
-    ExitCode::from(bwa_mem2_pure_rs::bwa_mem2::main::main(&argv) as u8)
+    ExitCode::from(bwa_mem2_pure_rs::cli_main(&argv) as u8)
 }

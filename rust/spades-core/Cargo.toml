@@ -6,7 +6,7 @@ license = "GPL-2.0-only"
 autobins = false
 
 [dependencies]
-bwa-mem2-pure-rs = { version = "0.2.2", optional = true }
+bwa-mem2-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/bwa-mem2-pure-rs", rev = "3f54fa4d775de66c55a48b2357b283cb7e1aa87c", default-features = false, optional = true }
 bytemuck = "1.25.2"
 flate2 = "1.1.11"
 hmmer-pure-rs = { path = "../vendor/hmmer-pure-rs", default-features = false }
