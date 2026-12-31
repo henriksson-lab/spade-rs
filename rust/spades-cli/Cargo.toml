@@ -6,7 +6,7 @@ license = "GPL-2.0-only"
 autobins = false
 
 [dependencies]
-bwa-mem2-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/bwa-mem2-pure-rs", rev = "3f54fa4d775de66c55a48b2357b283cb7e1aa87c", default-features = false, features = ["cli"], optional = true }
+bwa-mem2-pure-rs = { version = "0.3.0", default-features = false, features = ["cli"], optional = true }
 clap = { version = "4.6.1", features = ["string"], optional = true }
 libc = "0.2"
 minibwa-rs = { git = "https://github.com/henriksson-lab/minibwa-rs.git", rev = "74b10bd9422e34e87a597ec70af404996fa458fd" }

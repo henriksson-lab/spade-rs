@@ -114,7 +114,8 @@ dependencies = [
 [[package]]
 name = "bwa-mem2-pure-rs"
 version = "0.3.0"
-source = "git+https://github.com/henriksson-lab/bwa-mem2-pure-rs?rev=3f54fa4d775de66c55a48b2357b283cb7e1aa87c#3f54fa4d775de66c55a48b2357b283cb7e1aa87c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a78943e0728288f82f7af15d102ddc0326fdb35f976e38378e33fc470ee0ac49"
 dependencies = [
  "clap",
  "cpu-time",
