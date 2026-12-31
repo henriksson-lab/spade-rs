@@ -394,9 +394,8 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsais-rs"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec55b7be74ed721889b8bc62d53e6a032d2b3b9bb60a4942b45b1e8362e64583"
+version = "0.3.0"
+source = "git+https://github.com/henriksson-lab/libsais-rs?rev=727a9dd99beb4b2b044a4da6c4e79d6646165d1b#727a9dd99beb4b2b044a4da6c4e79d6646165d1b"
 dependencies = [
  "rayon",
 ]
@@ -424,8 +423,8 @@ dependencies = [
 
 [[package]]
 name = "minibwa-rs"
-version = "0.2.0"
-source = "git+https://github.com/henriksson-lab/minibwa-rs.git?rev=0f4b719b46c8c232ea25ea22f628e4632d037277#0f4b719b46c8c232ea25ea22f628e4632d037277"
+version = "0.5.0"
+source = "git+https://github.com/henriksson-lab/minibwa-rs.git?rev=74b10bd9422e34e87a597ec70af404996fa458fd#74b10bd9422e34e87a597ec70af404996fa458fd"
 dependencies = [
  "flate2",
  "libc",

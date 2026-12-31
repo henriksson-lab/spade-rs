@@ -50,7 +50,7 @@ impl ReferenceIndex {
             pool.install(build)
         } else {
             build()
-        };
+        }?;
         mb_bwt_cache(&mut bwt, 10);
         Ok(Self {
             index: mb_idx_t {

@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 pub(super) fn dispatch(args: super::ToolArgs) -> ExitCode {
@@ -13,10 +14,14 @@ pub(super) fn dispatch(args: super::ToolArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let (status, message) = minibwa_rs::index::main_index(&argv[1..]);
-    if status == 0 {
-        print!("{message}");
+    // The message can hold file names that are not UTF-8.
+    let written = if status == 0 {
+        io::stdout().write_all(&message)
     } else {
-        eprint!("{message}");
+        io::stderr().write_all(&message)
+    };
+    if written.is_err() {
+        return ExitCode::FAILURE;
     }
     ExitCode::from(status as u8)
 }

@@ -77,7 +77,7 @@ impl<'a> BwaIndex<'a> {
             l2b_add_seq(&mut l2b, len as u64, &bases, "", None, &mut seed);
         }
         if l2b.tot_len != 0 {
-            let mut bwt = mb_bwt_libsais(&l2b, 4, 1, 0, 1);
+            let mut bwt = mb_bwt_libsais(&l2b, 4, 1, 0, 1)?;
             // A depth-ten cache has over a million entries even for a tiny graph.
             let cache_depth = (l2b.tot_len.ilog2() / 2).clamp(1, 10);
             mb_bwt_cache(&mut bwt, cache_depth as i32);
@@ -109,7 +109,7 @@ impl<'a> BwaIndex<'a> {
                 &self.memopt,
                 index,
                 read_len,
-                query,
+                query.as_bytes(),
                 0,
                 &mut n_hits,
                 Some(scratch),
